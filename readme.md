@@ -33,9 +33,16 @@ Optional tools in `.\tools`, `C:\Tools`, Program Files or PATH: Sysinternals (si
 ### Linux / Arch
 
 ```bash
+# once
 sudo pacman -S --needed perl-image-exiftool 7zip msitools innoextract unshield cabextract osslsigncode clamav python-pefile trivy
+sudo freshclam
+trivy fs --download-db-only
+chmod +x snitch.sh
+
+# unzip the vendor package and run as your user, not root
+unzip package.zip -d ~/Software_Proveedor
 ./snitch.sh ~/Software_Proveedor
-./snitch.sh ~/software -o /tmp/out --quick
+./snitch.sh ~/Software_Proveedor -o ~/SNITCH_out --no-clam   # faster first pass
 ```
 
 Static analysis only. One upside: it opens InstallShield CABs with unshield, which you can't do on Windows without installing.
@@ -82,9 +89,16 @@ Herramientas opcionales en `.\tools`, `C:\Tools`, Program Files o PATH: Sysinter
 ### Linux / Endeavour
 
 ```bash
+# una vez
 sudo pacman -S --needed perl-image-exiftool 7zip msitools innoextract unshield cabextract osslsigncode clamav python-pefile trivy
+sudo freshclam
+trivy fs --download-db-only
+chmod +x snitch.sh
+
+# descomprimir el paquete y lanzar como tu usuario, no root
+unzip paquete.zip -d ~/Software_Proveedor
 ./snitch.sh ~/Software_Proveedor
-./snitch.sh ~/software -o /tmp/salida --quick
+./snitch.sh ~/Software_Proveedor -o ~/SNITCH_salida --no-clam   # primera vuelta rápida
 ```
 
 Solo hace el estático. Tiene una ventaja: abre los CAB de InstallShield con unshield, cosa que en Windows no se puede sin instalar.
