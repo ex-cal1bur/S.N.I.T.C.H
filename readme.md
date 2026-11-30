@@ -1,3 +1,5 @@
+![SNITCH](S.N.I.T.C.H.png)
+
 # SNITCH
 
 [English](#english) · [Español](#español)
