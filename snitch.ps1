@@ -45,7 +45,8 @@ param(
     [switch]$NoClam,
     [switch]$NoTrivy,
     [switch]$TrivyOffline,
-    [switch]$NoStrings
+    [switch]$NoStrings,
+    [string]$Optional          # regex extra de rutas que van en la entrega pero no se despliegan
 )
 
 if ($env:OS -ne 'Windows_NT') { Write-Host "snitch.ps1 es para Windows. En Linux usa snitch.sh" -ForegroundColor Red; return }
@@ -81,9 +82,65 @@ function Section($t) {
     Write-Host "  $t" -ForegroundColor Magenta
     Write-Host ("═" * 78) -ForegroundColor DarkGray
 }
+# Alcance: "Se instala" (núcleo), "Dependencia" (terceros/Microsoft que el instalador menciona),
+# "Dependencia no referenciada" (terceros que ningún script menciona) y "Herramienta de soporte" (no se despliega)
+$OptRx = '(?i)(^|/)(SysInternals[^/]*|Misc|Tools?|Utilities|Utils|Support|Manuals?|Docs?|Documentation|Extras?|Demos?|Samples?|Legacy|Old|WinXP|XP|Win2000|W2K)(/|$)|(windowsxp|xp_|mdac_typ|dotnetfx\.exe|NetFx20|dxsetup\.exe|wmp11|PRO2K3XP)'
+if ($Optional) { $OptRx += "|$Optional" }
+$ExtSrc = @{}; $PeByPath = @{}; $script:NF = $null
+$Sep = [IO.Path]::DirectorySeparatorChar
+function Get-Chain($p) {
+    $parts = @(); $srcs = @()
+    for ($k = 0; $k -lt 6; $k++) {
+        if (-not $ExtDir -or -not $p -or -not $p.StartsWith("$ExtDir$Sep", [StringComparison]::OrdinalIgnoreCase)) { break }
+        $top = Join-Path $ExtDir ($p.Substring($ExtDir.Length + 1).Split($Sep)[0])
+        $src = $ExtSrc[$top]; if (-not $src) { break }
+        $parts = @($p.Substring($top.Length).TrimStart($Sep)) + $parts; $srcs = @($src) + $srcs; $p = $src
+    }
+    $base = $p; if ($Target -and $p -and $p.StartsWith($Target, [StringComparison]::OrdinalIgnoreCase)) { $base = $p.Substring($Target.Length).TrimStart($Sep) }
+    return [pscustomobject]@{ Logica = (((@($base) + $parts) -join '/') -replace '\\','/'); Srcs = $srcs }
+}
+$MsRedist = '(?i)(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)'
+$KSop = 'Herramienta de soporte'; $KDep = 'Dependencia'; $KDepNR = 'Dependencia no referenciada'; $KCore = 'Se instala'
+$Tag = @{ $KSop = 'herramienta de soporte'; $KDep = 'dependencia'; $KDepNR = 'dependencia no referenciada' }
+$script:Corpus = $null
+function Test-DepPkg($sp) { $pe = $PeByPath[$sp]; return (($pe -and $pe.Clase -in 'Tercero','Microsoft') -or ($sp -match $MsRedist)) }
+function Get-Corpus {
+    if ($null -eq $script:Corpus) {
+        $sb = New-Object System.Text.StringBuilder
+        $ext = '.bat','.cmd','.ini','.iss','.inf','.xml','.json','.txt','.ps1','.vbs','.config','.nsi','.lst','.cfg','.prq','.sql'
+        foreach ($x in $allFiles) {
+            $f = $x.F; if ($ext -notcontains $f.Extension.ToLower() -or $f.Length -gt 2MB) { continue }
+            if ($x.Origen -ne 'Entrega') { $dep = $false; foreach ($sp in (Get-Chain $f.FullName).Srcs) { if (Test-DepPkg $sp) { $dep = $true; break } }; if ($dep) { continue } }
+            try { [void]$sb.AppendLine(([IO.File]::ReadAllText($f.FullName) -replace "`0", '').ToLower()) } catch {}
+        }
+        $script:Corpus = $sb.ToString()
+    }
+    return $script:Corpus
+}
+function Test-Referenced($sp) { $n = (Split-Path $sp -Leaf).ToLower(); $st = [IO.Path]::GetFileNameWithoutExtension($n); $c = Get-Corpus; return ($c.Contains($n) -or ($st.Length -ge 5 -and $c.Contains($st))) }
+function Test-Optional($p) { return ((Get-Chain $p).Logica -match $OptRx) }
+function Get-Kind($p) {
+    $c = Get-Chain $p
+    if ($c.Logica -match $OptRx) { return $KSop }
+    $deps = @($c.Srcs | Where-Object { Test-DepPkg $_ })
+    if (-not $deps.Count -and $c.Logica -match $MsRedist) { $deps = @($p) }
+    if (-not $deps.Count) { $pe = $PeByPath[$p]; if ($pe -and $pe.Clase -eq 'Tercero') { $deps = @($p) } }
+    if (-not $deps.Count) { return $KCore }
+    if ($c.Logica -match $MsRedist) { return $KDep }
+    foreach ($d in $deps) { if (Test-Referenced $d) { return $KDep } }
+    return $KDepNR
+}
+function Get-Alcance($files) {
+    $fl = @($files | Where-Object { $_ }); if (-not $fl.Count) { return 'General' }
+    $ks = @($fl | ForEach-Object { Get-Kind $_ })
+    foreach ($k in @($KCore, $KDep, $KDepNR, $KSop)) { if ($ks -contains $k) { return $k } }
+}
 function Add-F($Nivel, $Frase, $Accion, $Evid) {
-    $Findings.Add([pscustomobject]@{ Nivel=$Nivel; Categoria=$script:Cat; Frase=$Frase; Accion=$Accion; Evidencia=[string]$Evid })
+    $al = Get-Alcance $script:NF; $script:NF = $null
+    if ($al -eq $KDepNR -and $Accion) { $Accion += " Confirmar con el proveedor (o en el Footprint) si este paquete se instala: ningún script de la entrega lo menciona." }
+    $Findings.Add([pscustomobject]@{ Nivel=$Nivel; Alcance=$al; Categoria=$script:Cat; Frase=$Frase; Accion=$Accion; Evidencia=[string]$Evid })
     Write-Host ("  [{0}] " -f $NivelTxt[$Nivel]) -ForegroundColor $NivelColor[$Nivel] -NoNewline
+    if ($Tag.ContainsKey($al)) { Write-Host "[$($Tag[$al])] " -ForegroundColor DarkGray -NoNewline }
     Write-Host $Frase
     if ($Accion) { Write-Host "         -> $Accion" -ForegroundColor DarkGray }
     if ($Evid -and ([string]$Evid).Length -le 220) { Write-Host "         · $Evid" -ForegroundColor DarkGray }
@@ -247,15 +304,20 @@ function Corta($f) { $t = ($f -split '(?<=\.)\s')[0]; if ($t.Length -gt 110) { $
 function Write-Report($titulo, $cobertura) {
     $ord = $Findings | Sort-Object @{E={$NivelOrden[$_.Nivel]}}, Categoria
     $nM = @($Findings | Where-Object Nivel -eq 'MALO').Count
+    $mCore = @($Findings | Where-Object { $_.Nivel -eq 'MALO' -and $_.Alcance -ne $KSop }).Count
+    $mExtra = $nM - $mCore
+    $mNR = @($Findings | Where-Object { $_.Nivel -eq 'MALO' -and $_.Alcance -eq $KDepNR }).Count
+    if ($mNR) { $nota = "$mNR puntos en rojo están en dependencias que ningún script menciona: confirmar con el proveedor o en el Footprint si se instalan."; if ($cobertura) { $cobertura = "$cobertura $nota" } else { $cobertura = $nota } }
     $nP = @($Findings | Where-Object Nivel -eq 'PRECAUCION').Count
     $nI = @($Findings | Where-Object Nivel -eq 'INFO').Count
     $nB = @($Findings | Where-Object Nivel -eq 'BIEN').Count
     if ($Mode -eq 'Baseline') { $ver = "Baseline capturado: no aplica veredicto." }
-    elseif ($nM -gt 0) { $ver = "NO APTO TAL CUAL (orientativo). Pasaría a APTO CON CONDICIONES si se resuelven los $nM puntos en rojo." }
+    elseif ($mCore -gt 0) { $ver = "NO APTO TAL CUAL (orientativo): $mCore puntos en rojo en lo que se instala. Pasaría a APTO CON CONDICIONES si se resuelven." }
+    elseif ($mExtra -gt 0) { $ver = "APTO CON CONDICIONES (orientativo): no desplegar las $mExtra herramientas de soporte marcadas en rojo y aplicar las $nP precauciones." }
     elseif ($nP -gt 0) { $ver = "APTO CON CONDICIONES (orientativo): aplicar las $nP precauciones." }
     else { $ver = "APTO (orientativo): no se han encontrado problemas con las comprobaciones hechas." }
 
-    $Findings | Select-Object Nivel,Categoria,Frase,Accion,Evidencia | Export-Csv (Join-Path $OutDir "hallazgos.csv") -NoTypeInformation -Encoding UTF8
+    $Findings | Select-Object Nivel,Alcance,Categoria,Frase,Accion,Evidencia | Export-Csv (Join-Path $OutDir "hallazgos.csv") -NoTypeInformation -Encoding UTF8
 
     $txt = New-Object System.Text.StringBuilder
     [void]$txt.AppendLine("SNITCH v$SnitchVersion - $titulo")
@@ -271,7 +333,7 @@ function Write-Report($titulo, $cobertura) {
     if ($acc.Count) {
         [void]$txt.AppendLine("QUÉ HACER (por prioridad):")
         $i = 0
-        foreach ($a in $acc) { $i++; [void]$txt.AppendLine(("  {0,2}. [{1}] {2}" -f $i, $NivelTxt[$a.Nivel], $a.Accion)); [void]$txt.AppendLine("          (motivo: $(Corta $a.Frase))") }
+        foreach ($a in $acc) { $i++; [void]$txt.AppendLine(("  {0,2}. [{1}]{2} {3}" -f $i, $NivelTxt[$a.Nivel], $(if ($Tag.ContainsKey([string]$a.Alcance)) { " [$($Tag[$a.Alcance])]" } else { '' }), $a.Accion)); [void]$txt.AppendLine("          (motivo: $(Corta $a.Frase))") }
         [void]$txt.AppendLine("")
     }
     $SevOrd = @{ 'CRITICAL'=0; 'HIGH'=1; 'MEDIUM'=2; 'LOW'=3; 'UNKNOWN'=4 }
@@ -290,7 +352,7 @@ function Write-Report($titulo, $cobertura) {
     foreach ($g in ($Findings | Group-Object Categoria)) {
         [void]$txt.AppendLine(("-" * 78)); [void]$txt.AppendLine("  " + $g.Name); [void]$txt.AppendLine(("-" * 78))
         foreach ($f in ($g.Group | Sort-Object @{E={$NivelOrden[$_.Nivel]}})) {
-            [void]$txt.AppendLine(("[{0}] {1}" -f $NivelTxt[$f.Nivel], $f.Frase))
+            [void]$txt.AppendLine(("[{0}]{1} {2}" -f $NivelTxt[$f.Nivel], $(if ($Tag.ContainsKey([string]$f.Alcance)) { " [$($Tag[$f.Alcance])]" } else { '' }), $f.Frase))
             if ($f.Accion)    { [void]$txt.AppendLine("      -> $($f.Accion)") }
             if ($f.Evidencia) { [void]$txt.AppendLine("      · $($f.Evidencia)") }
         }
@@ -313,7 +375,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}th{background:#37474f;c
 </style></head><body><h1>SNITCH &middot; el chivato</h1>
 <div class="sub">$(& $E $titulo) &middot; $(Get-Date -Format 'yyyy-MM-dd HH:mm') &middot; $env:COMPUTERNAME &middot; modo $Mode</div>
 <div class="card"><p class="ver">$(& $E $ver)</p>
-<p><span class="b MALO">MALO $nM</span> <span class="b PRECAUCION">PRECAUCIÓN $nP</span>$(if ($Mode -eq 'Static') { " &nbsp; CVEs: <b>$($cvL.Count)</b> ($($cc['CRITICAL']) críticas, $($cc['HIGH']) altas, $($cc['MEDIUM']) medias, $($cc['LOW']) bajas)" })</p>
+<p><span class="b MALO">MALO $mCore</span>$(if ($mExtra) { " <span class=""e"">(+$mExtra en herramientas de soporte)</span>" }) <span class="b PRECAUCION">PRECAUCIÓN $nP</span>$(if ($Mode -eq 'Static') { " &nbsp; CVEs: <b>$($cvL.Count)</b> ($($cc['CRITICAL']) críticas, $($cc['HIGH']) altas, $($cc['MEDIUM']) medias, $($cc['LOW']) bajas)" })</p>
 $(if ($cobertura) { "<p><b>Cobertura:</b> " + (& $E $cobertura) + "</p>" })<p style="color:#888">El veredicto final lo pone el analista. Detalle completo (contexto y controles correctos) en 00_INFORME.txt y hallazgos.csv.</p></div>
 "@)
     foreach ($q in @(@('Proveedor','Lo tiene que corregir el proveedor'), @('Nosotros','Lo corregimos nosotros (instalación y configuración)'))) {
@@ -322,7 +384,8 @@ $(if ($cobertura) { "<p><b>Cobertura:</b> " + (& $E $cobertura) + "</p>" })<p st
         [void]$h.Append("<div class=""card""><h2>$($q[1]) ($($rows.Count))</h2><table><tr><th style=""width:96px"">Nivel</th><th>Problema</th><th style=""width:34%"">Acción</th></tr>")
         foreach ($f in $rows) {
             $ev = ''; if ($f.Evidencia) { $t = [string]$f.Evidencia; if ($t.Length -gt 400) { $t = $t.Substring(0,400) }; $ev = "<div class=""e"">$(& $E $t)</div>" }
-            [void]$h.Append("<tr><td><span class=""b $($f.Nivel)"">$($NivelTxt[$f.Nivel])</span></td><td>$(& $E $f.Frase)$ev</td><td>$(& $E $f.Accion)</td></tr>")
+            $chip = ''; if ($Tag.ContainsKey([string]$f.Alcance)) { $chip = "<div class=""e"" style=""margin-top:4px"">$($Tag[$f.Alcance])</div>" }
+            [void]$h.Append("<tr><td><span class=""b $($f.Nivel)"">$($NivelTxt[$f.Nivel])</span>$chip</td><td>$(& $E $f.Frase)$ev</td><td>$(& $E $f.Accion)</td></tr>")
         }
         [void]$h.Append("</table></div>")
     }
@@ -645,9 +708,27 @@ function Get-PeInfo($path) {
             $opt = $fs.Position; $magic = $br.ReadUInt16(); $is64 = ($magic -eq 0x20b)
             $fs.Position = $opt + 68; $subsys = $br.ReadUInt16(); $dllch = $br.ReadUInt16()
             $dd = $opt + 96; if ($is64) { $dd = $opt + 112 }
+            $fs.Position = $dd + 8; $impRva = $br.ReadUInt32()
             $fs.Position = $dd + 14 * 8; $clr = $br.ReadUInt32()
             $fs.Position = $opt + $optSize
-            $names = @(); for ($i = 0; $i -lt [Math]::Min([int]$nsec, 40); $i++) { $names += ([Text.Encoding]::ASCII.GetString($br.ReadBytes(8))).Trim([char]0); $fs.Position += 32 }
+            $names = @(); $secs = @()
+            for ($i = 0; $i -lt [Math]::Min([int]$nsec, 40); $i++) {
+                $names += ([Text.Encoding]::ASCII.GetString($br.ReadBytes(8))).Trim([char]0)
+                $vs = $br.ReadUInt32(); $va = $br.ReadUInt32(); $rs = $br.ReadUInt32(); $rp = $br.ReadUInt32(); $fs.Position += 16
+                $secs += ,@([int64]$va, [int64][Math]::Max($vs, $rs), [int64]$rp)
+            }
+            $dlls = @()
+            if ($impRva) {
+                $off = $null; foreach ($sx in $secs) { if ($impRva -ge $sx[0] -and $impRva -lt ($sx[0] + $sx[1])) { $off = $impRva - $sx[0] + $sx[2]; break } }
+                if ($null -ne $off -and $off -lt $fs.Length) {
+                    for ($k = 0; $k -lt 256; $k++) {
+                        $fs.Position = $off + $k * 20; [void]$br.ReadUInt32(); [void]$br.ReadUInt64(); $nmRva = $br.ReadUInt32(); $ft = $br.ReadUInt32()
+                        if ($nmRva -eq 0 -and $ft -eq 0) { break }
+                        $no = $null; foreach ($sx in $secs) { if ($nmRva -ge $sx[0] -and $nmRva -lt ($sx[0] + $sx[1])) { $no = $nmRva - $sx[0] + $sx[2]; break } }
+                        if ($null -ne $no -and $no -lt $fs.Length) { $fs.Position = $no; $bs = $br.ReadBytes(128); $z = [Array]::IndexOf($bs, [byte]0); if ($z -lt 0) { $z = $bs.Length }; $dlls += ([Text.Encoding]::ASCII.GetString($bs, 0, $z)).ToLower() }
+                    }
+                }
+            }
         } finally { $fs.Close() }
     } catch { return $null }
     $arch = switch ($machine) { 0x14c {'x86'} 0x8664 {'x64'} 0xAA64 {'ARM64'} default {('0x{0:X}' -f $machine)} }
@@ -655,7 +736,7 @@ function Get-PeInfo($path) {
     if ($d -gt [DateTime]'1995-01-01' -and $d -lt $Hoy.AddDays(2)) { $fecha = $d }
     $packer = ($names | Where-Object { $_ -match '^(?i)(UPX\d|\.aspack|\.adata|\.MPRESS\d|\.themida|\.vmp\d|\.enigma\d|\.petite|\.nsp\d|\.packed|PEC2|\.perplex)$' }) -join ','
     [pscustomobject]@{ Arch=$arch; Fecha=$fecha; EsDll=(($chars -band 0x2000) -ne 0); ASLR=(($dllch -band 0x40) -ne 0); DEP=(($dllch -band 0x100) -ne 0)
-                       CFG=(($dllch -band 0x4000) -ne 0); DotNet=($clr -ne 0); Packer=$packer; Subsistema=$subsys }
+                       CFG=(($dllch -band 0x4000) -ne 0); DotNet=($clr -ne 0); Packer=$packer; Subsistema=$subsys; Dlls=(($dlls | Select-Object -Unique) -join ';') }
 }
 function Get-Magic($path) {
     try { $fs = [IO.File]::OpenRead($path); try { $b = New-Object byte[] 4; [void]$fs.Read($b, 0, 4) } finally { $fs.Close() }; return (($b | ForEach-Object { '{0:X2}' -f $_ }) -join '') } catch { return '' }
@@ -792,6 +873,7 @@ for ($depth = 1; $depth -le 3; $depth++) {
             $dest = Join-Path $ExtDir ("{0}_{1:D3}_{2}" -f $depth, $i, ($f.BaseName -replace '[^\w\.-]','_'))
             if ($dest.Length -gt 180) { $dest = Join-Path $ExtDir ("{0}_{1:D3}" -f $depth, $i) }
             $estado = Expand-Pkg $f $tipo $dest
+            $ExtSrc[$dest] = $f.FullName
             if ($estado -like 'extraído*' -and (Test-Path $dest)) { $next += @(Get-ChildItem -LiteralPath $dest -Recurse -File -Force) }
         }
         $pkgRows.Add([pscustomobject]@{ Nivel=$depth; Tipo=$tipo; MB=[math]::Round($f.Length/1MB,1); Estado=$estado; Ruta=$f.FullName })
@@ -818,13 +900,15 @@ foreach ($m in $msiList) {
     foreach ($r in (Get-MsiTable $m.FullName 'Property')) { if ($r.Property -match '(?i)pass|pwd|secret|apikey|token' -and $r.Value -and $r.Value -notmatch '^\[.*\]$') { $propMsi += [pscustomobject]@{ MSI=$m.Name; Propiedad=$r.Property; Valor=$r.Value } } }
 }
 [void](Save-Csv $svcMsi "msi_servicios.csv"); [void](Save-Csv $caMsi "msi_customactions.csv"); [void](Save-Csv $propMsi "msi_propiedades_sensibles.csv")
-$svcMsiF = @($svcMsi | Where-Object { $_.MSI -notmatch '^(SQL|MSODBC|MSOLEDB|SQLNCLI|SSMS)' })
+$MsMsi = '(?i)^(SQL|MSODBC|MSOLEDB|SQLNCLI|SSMS|netfx|NDP|dotnet|vc_?red|vs_|windowsdesktop|aspnetcore|Microsoft)'
+$svcMsiF = @($svcMsi | Where-Object { $_.MSI -notmatch $MsMsi } | Sort-Object Nombre, Servicio, Cuenta -Unique)
+$caMsi = @($caMsi | Sort-Object MSI, Accion -Unique)
 foreach ($s in $svcMsiF) {
     $ini = switch ([string]$s.Inicio) { '2' {'automático'} '3' {'manual'} '4' {'deshabilitado'} default { $s.Inicio } }
     $cta = $s.Cuenta; if (-not $cta -or $cta -match 'LocalSystem') { $cta = 'SYSTEM' }
     Add-F 'INFO' "El MSI $($s.MSI) instala el servicio '$($s.Nombre)' (inicio $ini) que correrá como $cta." $(if ($cta -eq 'SYSTEM') { "Comprobar en el Footprint que su carpeta no es modificable por usuarios." }) "$($s.Servicio) $($s.Args)"
 }
-$caRiesgo = @($caMsi | Where-Object { ($_.Tipo -band 0x3F) -in 2,5,6,18,21,22,34,37,38,50,53,54 -and $_.MSI -notmatch '^(SQL|MSODBC|MSOLEDB|SQLNCLI)' })
+$caRiesgo = @($caMsi | Where-Object { ($_.Tipo -band 0x3F) -in 2,5,6,18,21,22,34,37,38,50,53,54 -and $_.MSI -notmatch $MsMsi })
 foreach ($g in ($caRiesgo | Group-Object MSI)) {
     $scr = @($g.Group | Where-Object { ($_.Tipo -band 0x3F) -in 5,6,21,22,37,38,53,54 })
     $sys = @($g.Group | Where-Object { ($_.Tipo -band 0x800) -and ($_.Tipo -band 0x400) })
@@ -847,7 +931,7 @@ foreach ($sc in $scopes) {
 Section "3. Binarios: firma digital y protecciones"
 Write-Host "  (inventariando binarios, puede tardar...)" -ForegroundColor DarkGray
 $PeExt = '.exe','.dll','.sys','.ocx','.cpl','.scr','.drv','.ax','.efi','.com','.mui','.tlb','.olb','.acm','.tsp','.pyd','.node','.winmd','.msstyles','.rll','.ds','.vxd','.ime','.flt','.sfx'
-$Terceros = 'Serilog|Newtonsoft|Swashbuckle|ZZZ Projects|Stefan Prodan|Trolltech|Qt Company|Perforce|Sysinternals|Realtek|Intel|Dell|eMPIA|ASIX|SafeNet|Thales|Rainbow|Flexera|Macrovision|InstallShield|Sony|Belkin|Prolific|Hipp, Wyrick|SQLite|Mistachkin|Oracle|Java|Python|Adobe|Igor Pavlov|NVIDIA|AMD|Logitech|Silicon Lab|FTDI|Wibu|Progress Software|Magnitude|Wiesemann|Holberg'
+$Terceros = 'Serilog|Newtonsoft|Swashbuckle|ZZZ Projects|Stefan Prodan|Trolltech|Qt Company|Perforce|Sysinternals|Realtek|Intel|Dell|eMPIA|ASIX|SafeNet|Thales|Rainbow|Flexera|Macrovision|InstallShield|Sony|Belkin|Prolific|Hipp, Wyrick|SQLite|Mistachkin|Oracle|Java|Python|Adobe|Igor Pavlov|NVIDIA|AMD|Logitech|Silicon Lab|FTDI|Wibu|Progress Software|Magnitude|Wiesemann'
 $n = 0
 $peData = @(foreach ($x in $allFiles) {
     $f = $x.F
@@ -866,12 +950,13 @@ $peData = @(foreach ($x in $allFiles) {
         Origen=$x.Origen; Clase=$clase; Nombre=$f.Name; Version=$num; FileVersion=([string]$vi.FileVersion).Trim(); ProductVersion=([string]$vi.ProductVersion).Trim()
         Producto=([string]$vi.ProductName).Trim(); Company=$comp; OriginalFilename=([string]$vi.OriginalFilename).Trim()
         Firma=[string]$sig.Status; Firmante=$signer
-        Arch=$pi.Arch; Compilado=$(if ($pi -and $pi.Fecha) { $pi.Fecha.ToString('yyyy-MM-dd') } else { '' }); ASLR=$pi.ASLR; DEP=$pi.DEP; CFG=$pi.CFG; DotNet=$pi.DotNet; EsDll=$pi.EsDll; Packer=$pi.Packer
+        Arch=$pi.Arch; Compilado=$(if ($pi -and $pi.Fecha) { $pi.Fecha.ToString('yyyy-MM-dd') } else { '' }); ASLR=$pi.ASLR; DEP=$pi.DEP; CFG=$pi.CFG; DotNet=$pi.DotNet; EsDll=$pi.EsDll; Packer=$pi.Packer; Dlls=$pi.Dlls
         ExtNoPE=$(if ($x.Origen -eq 'Entrega' -and $PeExt -notcontains $f.Extension.ToLower()) { 'SI' } else { '' }); Bytes=$f.Length; SHA256=(Get-H $f.FullName); Ruta=$f.FullName
     }
 })
 Write-Host ""
 [void](Save-Csv $peData "binarios.csv")
+foreach ($pp in $peData) { $PeByPath[$pp.Ruta] = $pp }
 $nTotal = $peData.Count
 $peData = @($peData | Group-Object SHA256, { $_.Nombre.ToLower() } | ForEach-Object { $_.Group | Sort-Object @{E={ $_.Ruta -match '(?i)(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)' }}, @{E={ $_.Origen -ne 'Entrega' }} | Select-Object -First 1 })
 $fab = @($peData | Where-Object Clase -eq 'Fabricante')
@@ -887,7 +972,7 @@ $fabNo = @($fab | Where-Object { $_.Firma -eq 'NotSigned' })
 $fabSi = @($fab | Where-Object { $_.Firma -eq 'Valid' })
 if ($fabNo.Count) {
     $exes = @($fabNo | Where-Object { -not $_.EsDll -and $_.Nombre -match '\.exe$' })
-    Add-F 'PRECAUCION' "$($fabNo.Count) binarios propios del fabricante NO están firmados ($($exes.Count) ejecutables). Sin firma no hay forma de saber si alguien los ha modificado." "Pedir al proveedor binarios firmados o, como mínimo, el hash oficial de cada versión." (Short ($exes + $fabNo | ForEach-Object { $_.Nombre }) 8)
+    $script:NF = @($fabNo | ForEach-Object Ruta); Add-F 'PRECAUCION' "$($fabNo.Count) binarios propios del fabricante NO están firmados ($($exes.Count) ejecutables). Sin firma no hay forma de saber si alguien los ha modificado." "Pedir al proveedor binarios firmados o, como mínimo, el hash oficial de cada versión." (Short ($exes + $fabNo | ForEach-Object { $_.Nombre }) 8)
 }
 if ($fabSi.Count) { Add-F 'BIEN' "$($fabSi.Count) binarios del fabricante tienen firma válida ($(Short ($fabSi | ForEach-Object { $_.Firmante }) 3))." $null $null }
 $msBad = @($peData | Where-Object { $_.Clase -eq 'Microsoft' -and $_.Firma -ne 'Valid' -and $_.Nombre -notmatch '\.(tlb|olb|mui)$' })
@@ -900,13 +985,13 @@ if ($ren.Count) { Add-F 'PRECAUCION' "$($ren.Count) ficheros son ejecutables de 
 $fabExe = @($fab | Where-Object { $_.Nombre -match '\.(exe|dll)$' -and $_.Arch })
 $sinProt = @($fabExe | Where-Object { -not $_.ASLR -or -not $_.DEP })
 if ($fabExe.Count) {
-    if ($sinProt.Count) { Add-F 'PRECAUCION' "$($sinProt.Count) de $($fabExe.Count) binarios del fabricante no tienen ASLR o DEP (protecciones básicas que dificultan explotar fallos de memoria). Es una nota de hardening, no una vulnerabilidad." "Pedir al proveedor que compile con /DYNAMICBASE y /NXCOMPAT." (Short ($sinProt | ForEach-Object { $_.Nombre }) 6) }
+    if ($sinProt.Count) { $script:NF = @($sinProt | ForEach-Object Ruta); Add-F 'PRECAUCION' "$($sinProt.Count) de $($fabExe.Count) binarios del fabricante no tienen ASLR o DEP (protecciones básicas que dificultan explotar fallos de memoria). Es una nota de hardening, no una vulnerabilidad." "Pedir al proveedor que compile con /DYNAMICBASE y /NXCOMPAT." (Short ($sinProt | ForEach-Object { $_.Nombre }) 6) }
     else { Add-F 'BIEN' "Todos los binarios del fabricante tienen ASLR y DEP activados." $null $null }
 }
 $pack = @($peData | Where-Object { $_.Packer })
-if ($pack.Count) { Add-F 'PRECAUCION' "$($pack.Count) binarios están empaquetados/ofuscados ($(Short ($pack | ForEach-Object { $_.Packer }) 3)): esconden su código y los antivirus los miran peor." "Normal en protectores de licencias; detonarlos en un sandbox antes de validar." (Short ($pack | ForEach-Object { Rel $_.Ruta })) }
+if ($pack.Count) { $script:NF = @($pack | ForEach-Object Ruta); Add-F 'PRECAUCION' "$($pack.Count) binarios están empaquetados/ofuscados ($(Short ($pack | ForEach-Object { $_.Packer }) 3)): esconden su código y los antivirus los miran peor." "Normal en protectores de licencias; detonarlos en un sandbox antes de validar." (Short ($pack | ForEach-Object { Rel $_.Ruta })) }
 $viejos = @($fabExe | Where-Object { $_.Compilado -and ([DateTime]$_.Compilado) -lt $Hoy.AddYears(-10) })
-if ($viejos.Count) { Add-F 'PRECAUCION' "$($viejos.Count) binarios del fabricante se compilaron hace más de 10 años: probablemente no reciben mantenimiento de seguridad." "Preguntar al proveedor si esos módulos siguen soportados." (Short ($viejos | Sort-Object Compilado | ForEach-Object { "$($_.Nombre) ($($_.Compilado))" }) 6) }
+if ($viejos.Count) { $script:NF = @($viejos | ForEach-Object Ruta); Add-F 'PRECAUCION' "$($viejos.Count) binarios del fabricante se compilaron hace más de 10 años: probablemente no reciben mantenimiento de seguridad." "Preguntar al proveedor si esos módulos siguen soportados." (Short ($viejos | Sort-Object Compilado | ForEach-Object { "$($_.Nombre) ($($_.Compilado))" }) 6) }
 $x86 = @($fabExe | Where-Object { $_.Arch -eq 'x86' -and -not $_.DotNet })
 if ($fabExe.Count -and $x86.Count -eq $fabExe.Count) { Add-F 'INFO' "Todos los binarios nativos del fabricante son de 32 bits." $null $null }
 
@@ -939,24 +1024,35 @@ else {
         else { $u = $null; if ($lid) { $u = "https://www.loldrivers.io/drivers/$lid/" }; Add-Cve 'BYOVD (sin CVE)' 'HIGH' "Driver $($d.Nombre) ($($d.Company))" $d.Version '' (Rel $d.Ruta) 'loldrivers' $u 'Listado en loldrivers sin CVE asignada' }
     }
     if (-not $lolDb.Ok) { }
-    elseif ($hits.Count) { Add-F 'MALO' "$($hits.Count) drivers son drivers VULNERABLES conocidos (loldrivers/BYOVD): sirven a un atacante para desactivar el EDR desde el kernel." "No validar con estos drivers; pedir versión corregida y bloquear sus hashes en el EDR." (Short ($hits | ForEach-Object { Rel $_.Ruta })) }
+    elseif ($hits.Count) { $script:NF = @($hits | ForEach-Object Ruta); Add-F 'MALO' "$($hits.Count) drivers son drivers VULNERABLES conocidos (loldrivers/BYOVD): sirven a un atacante para desactivar el EDR desde el kernel." "No instalar el paquete que trae estos drivers; si hace falta, pedir versión corregida y bloquear sus hashes en el EDR." (Short ($hits | ForEach-Object { Rel $_.Ruta })) }
     else { Add-F 'BIEN' "Ninguno de los $($drv.Count) drivers está en loldrivers (BD del $($lolDb.Fecha.ToString('yyyy-MM-dd')))." $null $null }
     if ($nom.Count) { Add-F 'PRECAUCION' "$($nom.Count) drivers se llaman igual que drivers vulnerables conocidos (hash distinto)." "Comprobar la versión exacta en loldrivers.io." (Short ($nom | ForEach-Object { $_.Nombre })) }
     $dNo = @($drv | Where-Object { $_.Firma -ne 'Valid' })
-    if ($dNo.Count) { Add-F 'PRECAUCION' "$($dNo.Count) drivers no tienen firma válida: Windows de 64 bits no debería cargarlos (o son de 32 bits/heredados)." "Instalar solo los drivers del hardware que se vaya a usar; descartar el resto de la carpeta." (Short ($dNo | ForEach-Object { $_.Nombre }) 6) }
+    if ($dNo.Count) { $script:NF = @($dNo | ForEach-Object Ruta); Add-F 'PRECAUCION' "$($dNo.Count) drivers no tienen firma válida: Windows de 64 bits no debería cargarlos (o son de 32 bits/heredados)." "Instalar solo los drivers del hardware que se vaya a usar; descartar el resto de la carpeta." (Short ($dNo | ForEach-Object { $_.Nombre }) 6) }
     $dOld = @($drv | Where-Object { $_.Compilado -and ([DateTime]$_.Compilado) -lt $Hoy.AddYears(-10) })
-    if ($dOld.Count) { Add-F 'PRECAUCION' "$($dOld.Count) drivers tienen más de 10 años." "Descartarlos si el hardware no se usa; los drivers antiguos son la vía típica de BYOVD." (Short ($dOld | ForEach-Object { "$($_.Nombre) ($($_.Compilado))" }) 6) }
+    if ($dOld.Count) { $script:NF = @($dOld | ForEach-Object Ruta); Add-F 'PRECAUCION' "$($dOld.Count) drivers tienen más de 10 años." "Descartarlos si el hardware no se usa; los drivers antiguos son la vía típica de BYOVD." (Short ($dOld | ForEach-Object { "$($_.Nombre) ($($_.Compilado))" }) 6) }
 }
 
 # ---------------------------------------------------------------------
 Section "5. Componentes y obsolescencia"
 function Add-EOL($nombre, $eolDate, $ficheros, $extra, $sev = 'MALO') {
     $d = [DateTime]$eolDate
-    $ev = Short ($ficheros | ForEach-Object { Rel $_.Ruta }) 3
+    $ev = Short ($ficheros | ForEach-Object { (Get-Chain $_.Ruta).Logica }) 3
+    $files = @($ficheros | ForEach-Object { $_.Ruta })
+    if ((Get-Alcance $files) -eq $KSop) {
+        if ($d -lt $Hoy) {
+            $dirs = Short ($files | ForEach-Object { $l = (Get-Chain $_).Logica; $l.Substring(0, [Math]::Max(0, $l.LastIndexOf('/'))) }) 2
+            $script:NF = $files; Add-F 'PRECAUCION' "$nombre está fuera de soporte desde $($d.ToString('dd/MM/yyyy')), pero solo aparece en herramientas de soporte o extras de la entrega.$extra" "No desplegar esa carpeta/paquete ($dirs): no hace falta para que funcione el software." $ev
+        }
+        return
+    }
+    $script:NF = $files
     if ($d -lt $Hoy) { Add-F $sev "$nombre está fuera de soporte desde $($d.ToString('dd/MM/yyyy')): ya no recibe parches de seguridad.$extra" "Pedir al proveedor una versión sobre un componente soportado; mientras, aislar el equipo y restringir su exposición de red." $ev }
-    elseif ($d -lt $Hoy.AddMonths(12)) { Add-F 'PRECAUCION' "$nombre deja de tener soporte el $($d.ToString('dd/MM/yyyy')).$extra" "Pedir al proveedor su plan de actualización." $ev }
+    elseif ($d -lt $Hoy.AddMonths(12)) { $script:NF = $files; Add-F 'PRECAUCION' "$nombre deja de tener soporte el $($d.ToString('dd/MM/yyyy')).$extra" "Pedir al proveedor su plan de actualización." $ev }
 }
 $byName = { param($rx) @($peData | Where-Object { $_.Nombre -match $rx }) }
+$VendorDlls = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($pp in ($peData | Where-Object { $_.Clase -eq 'Fabricante' -and $_.Dlls })) { if (-not (Test-Optional $pp.Ruta)) { foreach ($dl in ($pp.Dlls -split ';')) { if ($dl) { [void]$VendorDlls.Add($dl) } } } }
 # .NET (runtime incluido por la app)
 $clr = @(& $byName '^(coreclr\.dll|System\.Private\.CoreLib\.dll)$' | Where-Object { $_.Clase -ne 'Microsoft' -or $_.Ruta -notmatch '\\(Microsoft SQL Server|dotnet)\\' })
 foreach ($g in ($clr | Group-Object { ($_.Version -split '\.')[0..1] -join '.' })) {
@@ -1004,9 +1100,14 @@ foreach ($r in $rules) {
     if ($r.V -eq 'ADOBE') { $hit = @(& $byName $r.R | Where-Object { "$($_.Company)|$($_.Producto)" -match '(?i)adobe|macromedia|shockwave' }) }
     else { $hit = @(& $byName $r.R | Where-Object { -not $r.V -or $_.Version -match $r.V -or $_.FileVersion -match $r.V }) }
     if ($hit.Count) {
-        $inst = @($hit | Where-Object { $_.Ruta -notmatch '\\(Polybase|DTS|Extensibility|SSMS|Management Studio)\\' -and $_.Ruta -notmatch '(?i)(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)' })
-        $sev = 'MALO'; if ($r.N -like 'Visual C++*') { $sev = 'PRECAUCION' }
-        if ($inst.Count) { Add-EOL "$($r.N) ($($inst.Count) ficheros)" $r.D $inst "" $sev }
+        $inst = @($hit | Where-Object { $l = (Get-Chain $_.Ruta).Logica; $l -notmatch '/(Polybase|DTS|Extensibility|SSMS|Management Studio)/' -and $l -notmatch '(?i)(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)' })
+        if ($inst.Count -and $r.N -like 'Visual C++*') {
+            $usados = @($inst | Where-Object { $VendorDlls.Contains($_.Nombre) })
+            $resto  = @($inst | Where-Object { -not $VendorDlls.Contains($_.Nombre) })
+            if ($usados.Count) { Add-EOL "$($r.N) ($($usados.Count) ficheros), cargado por binarios del fabricante" $r.D $usados "" 'MALO' }
+            if ($resto.Count)  { Add-EOL "$($r.N) ($($resto.Count) ficheros, sin binario del fabricante que lo cargue)" $r.D $resto "" 'PRECAUCION' }
+        }
+        elseif ($inst.Count) { Add-EOL "$($r.N) ($($inst.Count) ficheros)" $r.D $inst "" 'MALO' }
         else { Add-F 'INFO' "$($r.N) aparece solo dentro de instaladores de Microsoft (SQL Server, .NET, redistribuibles) o en componentes opcionales que normalmente no se instalan." "Confirmar en el Footprint que no quedan instalados." (Short ($hit | ForEach-Object { Rel $_.Ruta }) 2) }
     }
 }
@@ -1028,13 +1129,13 @@ if ($l41.Count) {
 }
 # Paquetes heredados / doble uso / acceso remoto
 $legacy = @($allFiles | Where-Object { $_.Origen -eq 'Entrega' -and $_.F.Name -match '(?i)(windowsxp|xp_|mdac_typ|dotnetfx\.exe|NetFx20|dxsetup\.exe|wmp11|PRO2K3XP)' })
-if ($legacy.Count) { Add-F 'PRECAUCION' "La entrega incluye instaladores de la era Windows XP (.NET 2.0, MDAC, DirectX 9, WMP 11, drivers XP...)." "No instalarlos: en Windows 10/11 sobran y algunos rebajan la seguridad del equipo. Instalar solo lo necesario." (Short ($legacy | ForEach-Object { Rel $_.F.FullName }) 5) }
+if ($legacy.Count) { $script:NF = @($legacy | ForEach-Object { $_.F.FullName }); Add-F 'PRECAUCION' "La entrega incluye instaladores de la era Windows XP (.NET 2.0, MDAC, DirectX 9, WMP 11, drivers XP...)." "No instalarlos: en Windows 10/11 sobran y algunos rebajan la seguridad del equipo. Instalar solo lo necesario." (Short ($legacy | ForEach-Object { Rel $_.F.FullName }) 5) }
 $sysi = @($peData | Where-Object { $_.Company -match 'Sysinternals' -or $_.Producto -match 'Sysinternals' })
-if ($sysi.Count) { Add-F 'PRECAUCION' "La entrega incluye herramientas Sysinternals ($(Short ($sysi | ForEach-Object { $_.Nombre }) 4)). Son legítimas pero de doble uso (las usan también los atacantes)." "No dejarlas instaladas en el equipo final." $null }
+if ($sysi.Count) { $script:NF = @($sysi | ForEach-Object Ruta); Add-F 'PRECAUCION' "La entrega incluye herramientas Sysinternals ($(Short ($sysi | ForEach-Object { $_.Nombre }) 4)). Son legítimas pero de doble uso (las usan también los atacantes)." "No desplegar esa carpeta en el equipo final." $null }
 $remote = @($peData | Where-Object { "$($_.Nombre)|$($_.Producto)|$($_.Company)" -match '(?i)TeamViewer|AnyDesk|UltraVNC|TightVNC|RealVNC|winvnc|ScreenConnect|Radmin|LogMeIn|Ammyy|RustDesk|Splashtop|DameWare' })
-if ($remote.Count) { Add-F 'MALO' "Incluye software de ACCESO REMOTO ($(Short ($remote | ForEach-Object { $_.Producto } ) 3))." "Confirmar con el proveedor si es su vía de soporte; si se acepta, que pase por la VPN corporativa y con aprobación por sesión. Si no, no instalarlo." (Short ($remote | ForEach-Object { Rel $_.Ruta }) 3) }
+if ($remote.Count) { $script:NF = @($remote | ForEach-Object Ruta); Add-F 'MALO' "Incluye software de ACCESO REMOTO ($(Short ($remote | ForEach-Object { $_.Producto } ) 3))." "Confirmar con el proveedor si es su vía de soporte; si se acepta, que pase por la VPN corporativa y con aprobación por sesión. Si no, no instalarlo." (Short ($remote | ForEach-Object { Rel $_.Ruta }) 3) }
 $sentinel = @($peData | Where-Object { $_.Nombre -match '^(lservnt\.exe|hasplms\.exe|aksmon|CodeMeter\.exe)$' } | Sort-Object SHA256 -Unique)
-foreach ($s in $sentinel) { Add-F 'PRECAUCION' "Incluye un gestor de licencias que escucha por red ($($s.Nombre) $($s.Version) - $($s.Producto))." "Limitar su puerto en el firewall (Sentinel RMS: UDP/TCP 5093; HASP: 1947) a los equipos que comparten licencia." (Rel $s.Ruta) }
+foreach ($s in $sentinel) { $script:NF = @($s.Ruta); Add-F 'PRECAUCION' "Incluye un gestor de licencias que escucha por red ($($s.Nombre) $($s.Version) - $($s.Producto))." "Limitar su puerto en el firewall (Sentinel RMS: UDP/TCP 5093; HASP: 1947) a los equipos que comparten licencia." (Rel $s.Ruta) }
 $swag = @($peData | Where-Object { $_.Nombre -match '^Swashbuckle\.AspNetCore\.SwaggerUI\.dll$' })
 if ($swag.Count) { Add-F 'PRECAUCION' "Algún servicio web del fabricante incluye Swagger UI (documentación interactiva de la API)." "Comprobar tras instalar que /swagger no es accesible en producción." (Short ($swag | ForEach-Object { Split-Path (Split-Path $_.Ruta) -Leaf }) 3) }
 $web = @($peData | Where-Object { $_.Nombre -match '^Microsoft\.AspNetCore\.Server\.Kestrel\.Core\.dll$' })
@@ -1053,9 +1154,10 @@ if ($T.trivy -and -not $NoTrivy) {
     }
     $tv = @(); $tsec = @()
     foreach ($jf in (Get-ChildItem $RawDir -Filter 'trivy_*.json' -ErrorAction Ignore)) {
+        $troot = $Target; if ($jf.Name -notmatch 'Entrega') { $troot = $ExtDir }
         $j = Read-JsonBig $jf.FullName
         foreach ($res in @(G $j 'Results')) {
-            foreach ($v in @(G $res 'Vulnerabilities')) { if ($v) { $tl = [string](G $v 'Title'); if ($tl.Length -gt 140) { $tl = $tl.Substring(0,140) }; $tv += [pscustomobject]@{ Target=(G $res 'Target'); Pkg=(G $v 'PkgName'); Ver=(G $v 'InstalledVersion'); Fix=(G $v 'FixedVersion'); Sev=(G $v 'Severity'); CVE=(G $v 'VulnerabilityID'); URL=(G $v 'PrimaryURL'); Titulo=$tl } } }
+            foreach ($v in @(G $res 'Vulnerabilities')) { if ($v) { $tl = [string](G $v 'Title'); if ($tl.Length -gt 140) { $tl = $tl.Substring(0,140) }; $tv += [pscustomobject]@{ Abs=(Join-Path $troot ([string](G $res 'Target'))); Target=(G $res 'Target'); Pkg=(G $v 'PkgName'); Ver=(G $v 'InstalledVersion'); Fix=(G $v 'FixedVersion'); Sev=(G $v 'Severity'); CVE=(G $v 'VulnerabilityID'); URL=(G $v 'PrimaryURL'); Titulo=$tl } } }
             foreach ($s in @(G $res 'Secrets')) { if ($s) { $tsec += [pscustomobject]@{ Target=(G $res 'Target'); Regla=(G $s 'RuleID'); Sev=(G $s 'Severity'); Titulo=(G $s 'Title') } } }
         }
     }
@@ -1069,7 +1171,7 @@ if ($T.trivy -and -not $NoTrivy) {
             $c = @($g.Group | Where-Object Sev -eq 'CRITICAL').Count; $hh = @($g.Group | Where-Object Sev -eq 'HIGH').Count
             if (($c + $hh) -eq 0) { continue }
             $p = $g.Group[0]; $fix = ($g.Group | Where-Object Fix | Select-Object -First 1).Fix
-            Add-F $(if ($c) { 'MALO' } else { 'PRECAUCION' }) "La librería $($p.Pkg) $($p.Ver) tiene $($g.Count) vulnerabilidad$(if ($g.Count -ne 1) {'es'}) conocida$(if ($g.Count -ne 1) {'s'}) ($c crítica$(if ($c -ne 1) {'s'}), $hh alta$(if ($hh -ne 1) {'s'}))." $(if ($fix) { "Pedir al proveedor actualizarla (corregido en $fix)." } else { "Pedir al proveedor sustituirla o justificar que no es explotable." }) "$(Rel $p.Target) | $(Short ($g.Group | ForEach-Object { $_.CVE }) 4)"
+            $script:NF = @($g.Group | ForEach-Object Abs); Add-F $(if ($c) { 'MALO' } else { 'PRECAUCION' }) "La librería $($p.Pkg) $($p.Ver) tiene $($g.Count) vulnerabilidad$(if ($g.Count -ne 1) {'es'}) conocida$(if ($g.Count -ne 1) {'s'}) ($c crítica$(if ($c -ne 1) {'s'}), $hh alta$(if ($hh -ne 1) {'s'}))." $(if ($fix) { "Pedir al proveedor actualizarla (corregido en $fix)." } else { "Pedir al proveedor sustituirla o justificar que no es explotable." }) "$(Rel $p.Target) | $(Short ($g.Group | ForEach-Object { $_.CVE }) 4)"
         }
     }
     foreach ($s in $tsec) { Add-F $(if ($s.Sev -in 'CRITICAL','HIGH') { 'MALO' } else { 'PRECAUCION' }) "Trivy detecta un secreto: $($s.Titulo)." "Revisar el fichero y, si es real, pedir al proveedor que lo retire y rote la clave." (Rel $s.Target) }
@@ -1120,23 +1222,23 @@ if ($cred.Count) {
     $frase = "Hay $($cred.Count) líneas con contraseñas o claves EN CLARO en los scripts/configuración del instalador"
     if ($pw.Count) { $frase += " (valores: $(Short $pw 4))" }
     if ($pw.Count -lt $cred.Count -and $pw.Count -gt 0) { $frase += ". Varias cuentas comparten la misma contraseña" }
-    Add-F 'MALO' "$frase. Si son valores de fábrica, serán iguales en todas las instalaciones del proveedor." "Cambiar todas esas contraseñas tras instalar (con el procedimiento del proveedor para no romper la aplicación) y comprobarlo con -Mode Footprint -SqlCreds." (Short ($cred | ForEach-Object { "$(Split-Path $_.Fichero -Leaf):$($_.Linea) $($_.Texto)" }) 6)
+    $script:NF = @($cred | ForEach-Object Fichero); Add-F 'MALO' "$frase. Si son valores de fábrica, serán iguales en todas las instalaciones del proveedor." "Cambiar todas esas contraseñas tras instalar (con el procedimiento del proveedor para no romper la aplicación) y comprobarlo con -Mode Footprint -SqlCreds." (Short ($cred | ForEach-Object { "$(Split-Path $_.Fichero -Leaf):$($_.Linea) $($_.Texto)" }) 6)
 }
 $sqlc = @($hitsF | Where-Object Tipo -eq 'SQL')
 if ($sqlc | Where-Object { $_.Texto -match '(?i)SECURITYMODE\s*=\s*"?SQL' }) { Add-F 'PRECAUCION' "El instalador configura SQL Server con autenticación mixta (usuarios SQL además de Windows)." "Si es imprescindible, contraseñas fuertes y únicas; idealmente usar autenticación de Windows." $null }
 if ($sqlc | Where-Object { $_.Texto -match '(?i)TCPENABLED\s*=\s*1' }) { Add-F 'PRECAUCION' "El instalador abre SQL Server a la red (TCP habilitado)." "Restringir el puerto 1433 en el firewall a los equipos de la aplicación." $null }
-if ($sqlc | Where-Object { $_.Texto -match '(?i)CHECK_POLICY\s*=\s*OFF' }) { Add-F 'MALO' "El instalador DESACTIVA la política de contraseñas de SQL Server (CHECK_POLICY = OFF): permite claves triviales y sin bloqueo por intentos." "Reactivar CHECK_POLICY tras cambiar las contraseñas." (Short ($sqlc | Where-Object { $_.Texto -match 'CHECK_POLICY' } | ForEach-Object { Split-Path $_.Fichero -Leaf })) }
+if ($sqlc | Where-Object { $_.Texto -match '(?i)CHECK_POLICY\s*=\s*OFF' }) { $script:NF = @($sqlc | Where-Object { $_.Texto -match 'CHECK_POLICY' } | ForEach-Object Fichero); Add-F 'MALO' "El instalador DESACTIVA la política de contraseñas de SQL Server (CHECK_POLICY = OFF): permite claves triviales y sin bloqueo por intentos." "Reactivar CHECK_POLICY tras cambiar las contraseñas." (Short ($sqlc | Where-Object { $_.Texto -match 'CHECK_POLICY' } | ForEach-Object { Split-Path $_.Fichero -Leaf })) }
 if ($sqlc | Where-Object { $_.Texto -match '(?i)xp_cmdshell' }) { Add-F 'MALO' "Los scripts SQL usan/activan xp_cmdshell (ejecutar comandos del sistema desde SQL)." "Confirmar con el proveedor; si no es imprescindible, mantenerlo desactivado." $null }
 $perm = @($hitsF | Where-Object Tipo -eq 'Permisos')
-if ($perm.Count) { Add-F 'PRECAUCION' "$($perm.Count) comandos cambian permisos de carpetas dando acceso a Everyone/Users." "Revisar que no den ESCRITURA a usuarios sobre carpetas con ejecutables." (Short ($perm | ForEach-Object { "$(Split-Path $_.Fichero -Leaf): $($_.Texto)" }) 2) }
+if ($perm.Count) { $script:NF = @($perm | ForEach-Object Fichero); Add-F 'PRECAUCION' "$($perm.Count) comandos cambian permisos de carpetas dando acceso a Everyone/Users." "Revisar que no den ESCRITURA a usuarios sobre carpetas con ejecutables." (Short ($perm | ForEach-Object { "$(Split-Path $_.Fichero -Leaf): $($_.Texto)" }) 2) }
 $so = @($hitsF | Where-Object Tipo -eq 'SeguridadSO')
-if ($so.Count) { Add-F 'MALO' "Los scripts tocan protecciones del sistema (UAC, Defender, firma de drivers...)." "No ejecutar esos pasos; pedir al proveedor alternativa que no rebaje la seguridad." (Short ($so | ForEach-Object { "$(Split-Path $_.Fichero -Leaf): $($_.Texto)" }) 3) }
+if ($so.Count) { $script:NF = @($so | ForEach-Object Fichero); Add-F 'MALO' "Los scripts tocan protecciones del sistema (UAC, Defender, firma de drivers...)." "No ejecutar esos pasos; pedir al proveedor alternativa que no rebaje la seguridad." (Short ($so | ForEach-Object { "$(Split-Path $_.Fichero -Leaf): $($_.Texto)" }) 3) }
 $fw = @($hitsF | Where-Object Tipo -eq 'Firewall')
-if ($fw.Count) { Add-F 'PRECAUCION' "Los scripts modifican el firewall de Windows." "Revisar qué puertos abren y a quién." (Short ($fw | ForEach-Object { $_.Texto }) 3) }
+if ($fw.Count) { $script:NF = @($fw | ForEach-Object Fichero); Add-F 'PRECAUCION' "Los scripts modifican el firewall de Windows." "Revisar qué puertos abren y a quién." (Short ($fw | ForEach-Object { $_.Texto }) 3) }
 $cu = @($hitsF | Where-Object Tipo -eq 'Cuentas')
-if ($cu.Count) { Add-F 'MALO' "Los scripts añaden cuentas al grupo de Administradores." "No permitirlo sin justificación del proveedor." (Short ($cu | ForEach-Object { $_.Texto }) 3) }
+if ($cu.Count) { $script:NF = @($cu | ForEach-Object Fichero); Add-F 'MALO' "Los scripts añaden cuentas al grupo de Administradores." "No permitirlo sin justificación del proveedor." (Short ($cu | ForEach-Object { $_.Texto }) 3) }
 $de = @($hitsF | Where-Object Tipo -eq 'Descarga')
-if ($de.Count) { Add-F 'PRECAUCION' "Los scripts descargan cosas de internet durante la instalación." "Comprobar origen y que se haga por HTTPS; en un equipo sin internet fallará." (Short ($de | ForEach-Object { $_.Texto }) 3) }
+if ($de.Count) { $script:NF = @($de | ForEach-Object Fichero); Add-F 'PRECAUCION' "Los scripts descargan cosas de internet durante la instalación." "Comprobar origen y que se haga por HTTPS; en un equipo sin internet fallará." (Short ($de | ForEach-Object { $_.Texto }) 3) }
 $pe2 = @($hitsF | Where-Object Tipo -eq 'Persistencia')
 if ($pe2.Count) { Add-F 'INFO' "Los scripts crean servicios, tareas o arranques automáticos." $null (Short ($pe2 | ForEach-Object { "$(Split-Path $_.Fichero -Leaf): $($_.Texto)" }) 3) }
 if (-not ($cred.Count + $sqlc.Count + $perm.Count + $so.Count + $cu.Count)) { Add-F 'BIEN' "No se han encontrado contraseñas en claro ni cambios peligrosos de configuración en los scripts." $null $null }
@@ -1150,8 +1252,8 @@ $certs = @(foreach ($x in $allFiles) { $f = $x.F; if ($CertExt -notcontains $f.E
     [pscustomobject]@{ Fichero=$f.Name; Priv=$priv; Ruta=$f.FullName } })
 [void](Save-Csv $certs "certificados.csv")
 $cK = @($certs | Where-Object Priv -eq 'CLAVE'); $cC = @($certs | Where-Object Priv -eq 'CONTENEDOR')
-if ($cK.Count) { Add-F 'MALO' "La entrega incluye $($cK.Count) CLAVES PRIVADAS en claro: serán las mismas en todas las instalaciones del proveedor." "Pedir al proveedor que el certificado se genere en cada instalación." (Short ($cK | ForEach-Object { Rel $_.Ruta })) }
-if ($cC.Count) { Add-F 'PRECAUCION' "La entrega incluye $($cC.Count) almacenes de certificados (.pfx/.p12/.jks) que pueden llevar clave privada." "Comprobar si contienen clave privada y si es común a todos los clientes." (Short ($cC | ForEach-Object { Rel $_.Ruta })) }
+if ($cK.Count) { $script:NF = @($cK | ForEach-Object Ruta); Add-F 'MALO' "La entrega incluye $($cK.Count) CLAVES PRIVADAS en claro: serán las mismas en todas las instalaciones del proveedor." "Pedir al proveedor que el certificado se genere en cada instalación." (Short ($cK | ForEach-Object { Rel $_.Ruta })) }
+if ($cC.Count) { $script:NF = @($cC | ForEach-Object Ruta); Add-F 'PRECAUCION' "La entrega incluye $($cC.Count) almacenes de certificados (.pfx/.p12/.jks) que pueden llevar clave privada." "Comprobar si contienen clave privada y si es común a todos los clientes." (Short ($cC | ForEach-Object { Rel $_.Ruta })) }
 $rootInst = @($peData | Where-Object { $_.Nombre -match '(?i)root.*cert|cert.*root|InstallCert' })
 if ($rootInst.Count) { Add-F 'PRECAUCION' "El software trae una utilidad para instalar un certificado raíz en el equipo ($(Short ($rootInst | ForEach-Object { $_.Nombre }) 2))." "En el Footprint, ver qué CA se añade y preguntar al proveedor si es única por instalación." $null }
 
@@ -1216,7 +1318,22 @@ if ($T.clamscan -and -not $NoClam) {
     $found = @($clamOut | Where-Object { $_ -match ' FOUND$' })
     $scanned = ($clamOut | Where-Object { $_ -match '^Scanned files:\s*(\d+)' } | ForEach-Object { [int]($_ -replace '\D','') } | Measure-Object -Sum).Sum
     if ($clamOut -match 'No supported database files found|cli_loaddb') { Add-F 'PRECAUCION' "ClamAV no tiene base de firmas: el escaneo no se ha hecho." "Ejecutar freshclam (o copiar main.cvd/daily.cvd/bytecode.cvd a la carpeta database de ClamAV) y repetir." $null }
-    elseif ($found.Count) { Add-F 'MALO' "ClamAV detecta $($found.Count) ficheros como malware: $(Short ($found | ForEach-Object { ($_ -split ': ')[-1] -replace ' FOUND$','' }) 3)." "No instalar. Detonar esos ficheros en un sandbox y confirmar con el proveedor (puede ser un falso positivo de empaquetador)." (Short ($found | ForEach-Object { Rel ($_ -replace ': .* FOUND$','') }) 4) }
+    elseif ($found.Count) {
+        $reales = @(); $dudosos = @()
+        foreach ($l in ($found | Select-Object -Unique)) {
+            if ($l -notmatch '^(.*): (\S+) FOUND$') { continue }
+            $fp = $Matches[1]; $sig = $Matches[2]; $pe = $PeByPath[$fp]
+            $ms = $pe -and ($pe.Clase -eq 'Microsoft' -or $pe.Company -match '(?i)microsoft')
+            $gen = $sig -match '(?i)\.(Agent|Heur\w*|Generic|Gen|Packed|PUA|Malware)[.-]|Heuristics?\.'
+            $o = [pscustomobject]@{ Ruta=$fp; Sig=$sig; PE=$pe }
+            if ($gen -and ($ms -or ($pe -and $pe.Firma -eq 'Valid'))) { $dudosos += $o } else { $reales += $o }
+        }
+        if ($reales.Count) { $script:NF = @($reales | ForEach-Object Ruta); Add-F 'MALO' "ClamAV detecta $($reales.Count) ficheros como malware: $(Short ($reales | ForEach-Object Sig) 3)." "No instalar. Detonar esos ficheros en un sandbox y confirmar con el proveedor (puede ser un falso positivo de empaquetador)." (Short ($reales | ForEach-Object { (Get-Chain $_.Ruta).Logica }) 4) }
+        foreach ($x in $dudosos) {
+            $desc = $x.PE.Producto; if (-not $desc) { $desc = $x.PE.Company }; if ($x.PE.Compilado) { $desc += ", $($x.PE.Compilado)" }
+            $script:NF = @($x.Ruta); Add-F 'PRECAUCION' "A CONFIRMAR: ClamAV marca $(Split-Path $x.Ruta -Leaf) ($desc) con una firma genérica ($($x.Sig)). Huele a falso positivo." "Consultar el SHA256 $($x.PE.SHA256) en VirusTotal; aunque salga limpio, si no hace falta para el software, no desplegarlo." (Get-Chain $x.Ruta).Logica
+        }
+    }
     else { Add-F 'BIEN' "ClamAV no detecta malware conocido en $scanned ficheros (incluido el contenido de paquetes). Ojo: no detectar no es garantía de limpio." $null $null }
 } elseif (-not $NoClam) { Add-F 'INFO' "ClamAV no está disponible: sin escaneo antivirus local." "Instalar ClamAV (clamav.net) con su base de firmas." $null }
 if ($sigRows.Count) {
