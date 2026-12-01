@@ -66,10 +66,19 @@ RAW = os.path.join(OUT, "raw"); EXT = os.path.join(OUT, "extraido")
 os.makedirs(RAW, exist_ok=True)
 
 FINDINGS = []; CAT = ["General"]; ERRORS = []; CVES = []
-def add_cve(cve, sev, comp, ver, fix, donde, fuente, url=None, nota=""):
+def add_cve(cve, sev, comp, ver, fix, donde, fuente, url=None, nota="", absp=None):
     if not url:
         url = f"https://nvd.nist.gov/vuln/detail/{cve}" if cve.startswith("CVE-") else (f"https://github.com/advisories/{cve}" if cve.startswith("GHSA-") else "")
-    CVES.append(dict(CVE=cve, Severidad=(sev or "UNKNOWN").upper(), Componente=comp, Version=ver or "", CorregidoEn=fix or "", Donde=donde or "", Fuente=fuente, URL=url, Nota=nota))
+    if absp: donde = chain(absp)[0]
+    CVES.append(dict(CVE=cve, Severidad=(sev or "UNKNOWN").upper(), Componente=comp, Version=ver or "", CorregidoEn=fix or "", Donde=donde or "", Fuente=fuente, URL=url, Nota=nota, Abs=absp or ""))
+# Falsos positivos conocidos de antivirus: SHA256 -> motivo. Ampliable con ~/.snitch/fp_conocidos.csv (SHA256,Nombre,Motivo)
+KNOWN_FP = {"0C5F9C7041D9133BE7FB247567FD1A25676C3D0A127499DF4322CA2AC2C4E2C2":
+            "amcap.exe, ejemplo de captura de vídeo del SDK de DirectX 8.0 (Microsoft, 2001); firma genérica Agent"}
+try:
+    with open(os.path.join(os.path.expanduser("~"), ".snitch", "fp_conocidos.csv"), encoding="utf-8-sig") as fh:
+        for r in csv.DictReader(fh):
+            if r.get("SHA256"): KNOWN_FP[r["SHA256"].strip().upper()] = f"{r.get('Nombre', '')}: {r.get('Motivo', '')}".strip(": ")
+except Exception: pass
 DRV_CVE = {"iqvw64e.sys": [("CVE-2015-2291", "HIGH")], "iqvw64.sys": [("CVE-2015-2291", "HIGH")], "rtcore64.sys": [("CVE-2019-16098", "HIGH")],
            "dbutil_2_3.sys": [("CVE-2021-21551", "HIGH")], "gdrv.sys": [("CVE-2018-19320", "CRITICAL")], "aswarpot.sys": [("CVE-2022-26522", "HIGH")]}
 def section(t):
@@ -92,7 +101,7 @@ def chain(p):
         src = EXTSRC.get(top)
         if not src: break
         parts.insert(0, os.path.relpath(p, top)); srcs.insert(0, src); p = src
-    base = os.path.relpath(p, TARGET) if p.startswith(TARGET) else p
+    base = os.path.relpath(p, TARGET) if p.startswith(TARGET + os.sep) else (os.path.relpath(p, OUT) if p.startswith(OUT + os.sep) else p)
     return "/".join([base] + parts), srcs
 MSREDIST = re.compile(r"(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)", re.I)
 SOPORTE, DEP, DEPNR, CORE = "Herramienta de soporte", "Dependencia", "Dependencia no referenciada", "Se instala"
@@ -568,8 +577,8 @@ else:
         lst = [(x_, "HIGH") for x_ in cv] or DRV_CVE.get(d["Nombre"].lower(), [])
         url = f"https://www.loldrivers.io/drivers/{lid}/" if lid else None
         if lst:
-            for cid_, sv in lst: add_cve(cid_, sv, f"Driver {d['Nombre']} ({d['Company']})", d["Version"], "no instalar / versión corregida del fabricante", rel(d["Ruta"]), "loldrivers", None, "Driver vulnerable conocido (BYOVD)")
-        else: add_cve("BYOVD (sin CVE)", "HIGH", f"Driver {d['Nombre']} ({d['Company']})", d["Version"], "", rel(d["Ruta"]), "loldrivers", url, "Listado en loldrivers sin CVE asignada")
+            for cid_, sv in lst: add_cve(cid_, sv, f"Driver {d['Nombre']} ({d['Company']})", d["Version"], "no instalar / versión corregida del fabricante", rel(d["Ruta"]), "loldrivers", None, "Driver vulnerable conocido (BYOVD)", d["Ruta"])
+        else: add_cve("BYOVD (sin CVE)", "HIGH", f"Driver {d['Nombre']} ({d['Company']})", d["Version"], "", rel(d["Ruta"]), "loldrivers", url, "Listado en loldrivers sin CVE asignada", d["Ruta"])
     if not lol["ok"]: pass
     elif hits: F("MALO", f"{len(hits)} drivers son drivers VULNERABLES conocidos (loldrivers/BYOVD): sirven a un atacante para desactivar el EDR desde el kernel.", "No instalar el paquete que trae estos drivers; si hace falta, pedir versión corregida y bloquear sus hashes en el EDR.", short([chain(d["Ruta"])[0] for d in hits]), [d["Ruta"] for d in hits])
     else: F("BIEN", f"Ninguno de los {len(drv)} drivers está en loldrivers (BD del {lol['fecha']:%Y-%m-%d}).")
@@ -651,11 +660,11 @@ l4s = [p for p in jars if re.match(r"^log4j-core-2\.((\d|1[0-6])(\.\d+)*|17\.0)\
 l41 = [p for p in jars if os.path.basename(p).startswith("log4j-1.")]
 for p in l4s:
     for cid_, sv in (("CVE-2021-44228", "CRITICAL"), ("CVE-2021-45046", "CRITICAL"), ("CVE-2021-45105", "MEDIUM"), ("CVE-2021-44832", "MEDIUM")):
-        add_cve(cid_, sv, "Apache log4j-core", re.sub(r"^log4j-core-|\.jar$", "", os.path.basename(p)), "2.17.1", rel(p), "regla SNITCH")
+        add_cve(cid_, sv, "Apache log4j-core", re.sub(r"^log4j-core-|\.jar$", "", os.path.basename(p)), "2.17.1", rel(p), "regla SNITCH", None, "", p)
 for p in l41:
     opt = bool(re.search(r"/(DTS|Polybase)/", p, re.I))
     for cid_, sv in (("CVE-2019-17571", "CRITICAL"), ("CVE-2022-23305", "CRITICAL"), ("CVE-2022-23302", "HIGH"), ("CVE-2022-23307", "HIGH"), ("CVE-2021-4104", "HIGH")):
-        add_cve(cid_, sv, "Apache log4j 1.x (sin soporte)", re.sub(r"^log4j-|\.jar$", "", os.path.basename(p)), "migrar a log4j 2.17.1+ / reload4j", rel(p), "regla SNITCH", None, "Solo en componente opcional de SQL Server" if opt else "")
+        add_cve(cid_, sv, "Apache log4j 1.x (sin soporte)", re.sub(r"^log4j-|\.jar$", "", os.path.basename(p)), "migrar a log4j 2.17.1+ / reload4j", rel(p), "regla SNITCH", None, "Solo en componente opcional de SQL Server" if opt else "", p)
 if l4s: F("MALO", "Incluye log4j-core vulnerable a Log4Shell (CVE-2021-44228 y siguientes).", "Exigir log4j 2.17.1 o superior.", short([rel(p) for p in l4s]))
 if l41:
     if all(re.search(r"/(DTS|Polybase)/", p, re.I) for p in l41): F("INFO", "log4j 1.x (sin soporte desde 2015) aparece solo en componentes opcionales de SQL Server (DTS/PolyBase).", "Confirmar en el Footprint que no se instalan.", short([os.path.basename(p) for p in l41], 2))
@@ -692,7 +701,7 @@ if T["trivy"] and not A.no_trivy:
     tv = list({(v["Target"], v["Pkg"], v["Ver"], v["CVE"]): v for v in tv}.values())
     tsec = list({(x["Target"], x["Regla"]): x for x in tsec}.values())
     save_csv(tv, "trivy_vulns.csv"); save_csv(tsec, "trivy_secretos.csv")
-    for v in tv: add_cve(v["CVE"], v["Sev"], v["Pkg"], v["Ver"], v["Fix"], v["Target"], "Trivy", v["URL"] or None, v["Titulo"])
+    for v in tv: add_cve(v["CVE"], v["Sev"], v["Pkg"], v["Ver"], v["Fix"], rel(v["Abs"]), "Trivy", v["URL"] or None, v["Titulo"], v["Abs"])
     if not any(f.startswith("trivy_") and f.endswith(".json") for f in os.listdir(RAW)):
         F("PRECAUCION", "Trivy no ha generado resultados (¿sin base de datos de vulnerabilidades o sin internet?).", "Ejecutar 'trivy fs --download-db-only' con internet una vez y repetir con --trivy-offline.")
     elif not tv: F("BIEN", "Trivy no encuentra CVEs en las librerías que reconoce (.NET deps.json, Java, npm, Python).")
@@ -802,6 +811,19 @@ if not A.no_strings:
     RIP = re.compile(rb"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])")
     NOISE = re.compile(r"(?i)(microsoft\.com|windows\.com|windowsupdate|msdn|aka\.ms|w3\.org|xmlsoap|schemas\.|digicert|verisign|symantec|globalsign|sectigo|usertrust|comodo|entrust|thawte|godaddy|ocsp\.|crl\.|\.crl\b|\.crt\b|purl\.org|openxmlformats|ns\.adobe|apache\.org|gnu\.org|unicode\.org|ietf\.org|iana\.org|github\.com|facebook|twitter|instagram|soundcloud|fb\.me|swagger\.io|example\.(com|org)|newtonsoft|sqlite\.org|serilog|nuget\.org|dotnet|exslt\.org|iec\.ch|icu-project|mozilla\.org|xml\.org|openssl\.org)")
     urls, ips = {}, {}
+    def nver(v): return ".".join(str(int(x)) for x in re.split(r"[.,]\s*", v.strip()) if x.isdigit())
+    ALLVERS = set()
+    for x in pes:
+        for v in (x["Version"], x["FileVersion"], x["ProductVersion"]):
+            for m in re.findall(r"\d+(?:[.,]\s?\d+){1,3}", v or ""): ALLVERS.add(nver(m))
+    VERCTX = re.compile(r"(?i)(ver(sion)?|build|rev(ision)?|\bv|release|driverver)[\s:=._,-]*$|,\s*$")
+    def ip_version_like(ip, blob, start, pe):
+        n = nver(ip)
+        if n in ALLVERS: return True
+        mm = ".".join(n.split(".")[:2])
+        if any(nver(v).startswith(mm + ".") for v in (pe["Version"], pe["FileVersion"], pe["ProductVersion"]) if v): return True
+        before = blob[max(0, start - 32):start].decode("latin-1", errors="ignore").replace("\x00", "").rstrip()
+        return bool(VERCTX.search(before))
     for p in [x for x in pes if x["Clase"] != "Microsoft" and x["Bytes"] < (64 << 20)]:
         try: b = open(p["Ruta"], "rb").read()
         except Exception: continue
@@ -810,7 +832,9 @@ if not A.no_strings:
             for m in RURL.findall(blob):
                 v = m.decode("latin-1").rstrip(".,);'")
                 if not NOISE.search(v): urls.setdefault(v, set()).add(p["Nombre"])
-            for m in RIP.findall(blob): ips.setdefault(m.decode(), set()).add(p["Nombre"])
+            for m in RIP.finditer(blob):
+                v = m.group(0).decode()
+                if not ip_version_like(v, blob, m.start(), p): ips.setdefault(v, set()).add(p["Nombre"])
     def ip_pub(ip):
         if any(len(x) > 1 and x.startswith("0") for x in ip.split(".")): return False
         o = [int(x) for x in ip.split(".")]
@@ -852,13 +876,21 @@ if T["clamscan"] and not A.no_clam:
         F("PRECAUCION", "ClamAV no tiene base de firmas: el escaneo no se ha hecho.", "Ejecutar 'sudo freshclam' (o copiar main/daily/bytecode.cvd a /var/lib/clamav) y repetir.")
     elif found:
         GEN = re.compile(r"(?i)\.(Agent|Heur\w*|Generic|Gen|Packed|PUA|Malware)[.-]|Heuristics?\.|\.Agent-")
-        dudosos, reales = [], []
+        dudosos, reales, conocidos = [], [], []
         for l in dict.fromkeys(found):
             path, sig = l.rsplit(": ", 1)[0], l.rsplit(": ", 1)[-1][:-6]
             pe = PE_BY_PATH.get(path) or {}
+            if sha256(path) in KNOWN_FP: conocidos.append((path, sig, KNOWN_FP[sha256(path)])); continue
             ms = pe.get("Clase") == "Microsoft" or re.search(r"(?i)microsoft", pe.get("Company", "") or "")
             (dudosos if GEN.search(sig) and (ms or pe.get("Firma") == "Valid") else reales).append((path, sig, pe))
         if reales: F("MALO", f"ClamAV detecta {len(reales)} ficheros como malware: {short([x[1] for x in reales], 3)}.", "No instalar. Detonar esos ficheros en un sandbox y confirmar con el proveedor (puede ser un falso positivo de empaquetador).", short([chain(x[0])[0] for x in reales], 4), [x[0] for x in reales])
+        porhash = {}
+        for path, sig, motivo in conocidos: porhash.setdefault(sha256(path), []).append((path, sig, motivo))
+        for h, g in porhash.items():
+            copias = f" ({len(g)} copias)" if len(g) > 1 else ""
+            F("INFO", f"ClamAV marca {os.path.basename(g[0][0])}{copias} con {g[0][1]}, pero es un falso positivo conocido: {g[0][2]}.", None,
+              f"SHA256 {h} | {short([chain(x[0])[0] for x in g], 4)} | raw/clamav.txt es la salida cruda de ClamAV y lo sigue listando", [x[0] for x in g])
+        if conocidos and not reales and not dudosos: F("BIEN", f"Quitando los falsos positivos conocidos, ClamAV no detecta malware en {scanned} ficheros.")
         for path, sig, pe in dudosos:
             F("PRECAUCION", f"A CONFIRMAR: ClamAV marca {os.path.basename(path)} ({pe.get('Producto') or pe.get('Company') or 'binario de Microsoft'}{', ' + pe.get('Compilado', '') if pe.get('Compilado') else ''}) con una firma genérica ({sig}). Huele a falso positivo.",
               f"Consultar el SHA256 {pe.get('SHA256', sha256(path))} en VirusTotal; aunque salga limpio, si no hace falta para el software, no desplegarlo.", chain(path)[0], [path])
@@ -921,17 +953,48 @@ if acc:
     for i, a in enumerate(acc, 1): L += [f"  {i:2}. [{NTXT[a['Nivel']]}]" + (f" [{TAG[a['Alcance']]}]" if a["Alcance"] in TAG else "") + f" {a['Accion']}", f"          (motivo: {corta(a['Frase'])})"]
     L.append("")
 SEVORD = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
-CVES.sort(key=lambda x: (SEVORD.get(x["Severidad"], 4), x["Componente"], x["CVE"]))
-cvecnt = Counter(x["Severidad"] for x in CVES)
+SEVES = {"CRITICAL": "críticas", "HIGH": "altas", "MEDIUM": "medias", "LOW": "bajas"}
+# Condiciones para que una CVE sea explotable (si no se dan, baja la severidad en contexto)
+CVE_COND = {"CVE-2019-17571": "solo si se usa el SocketServer de log4j", "CVE-2022-23305": "solo con JDBCAppender configurado",
+            "CVE-2022-23302": "solo con JMSSink configurado", "CVE-2022-23307": "solo si se usa Chainsaw", "CVE-2021-4104": "solo con JMSAppender configurado"}
+def cve_ctx(x):
+    sev = x["Severidad"]; a = x.get("Abs") or ""
+    k = kind(a) if a else CORE; lg = "/" + chain(a)[0] + "/" if a else ""
+    if k == SOPORTE: return "LOW", "herramienta de soporte: no se despliega"
+    if OPT.search(lg): return "LOW", "componente opcional de SQL Server: normalmente no se instala"
+    if x["CVE"] in CVE_COND:
+        s2 = sev if SEVORD.get(sev, 4) >= SEVORD["MEDIUM"] else "MEDIUM"
+        return s2, CVE_COND[x["CVE"]] + "; el kit no trae esa configuración"
+    if k == DEPNR: return sev, "dependencia que ningún script menciona: confirmar si se instala"
+    if k == DEP: return sev, "dependencia que despliega el instalador"
+    return sev, "se instala con el software"
+grp = {}
+for x in CVES:
+    key = x["CVE"] if not x["CVE"].startswith("BYOVD") else x["CVE"] + "|" + x["Componente"]
+    sc, txt = cve_ctx(x); x["SevCtx"], x["Ctx"] = sc, txt
+    grp.setdefault(key, []).append(x)
+CVEU = []
+for key, g in grp.items():
+    top = min(g, key=lambda y: (SEVORD.get(y["SevCtx"], 4), SEVORD.get(y["Severidad"], 4)))
+    rutas = sorted({y["Donde"] for y in g if y["Donde"]})
+    CVEU.append(dict(CVE=g[0]["CVE"], Severidad=min((y["Severidad"] for y in g), key=lambda v: SEVORD.get(v, 4)),
+                     SeveridadContexto=top["SevCtx"], Contexto=top["Ctx"],
+                     Componente=" | ".join(sorted({y["Componente"] for y in g})), Version=" | ".join(sorted({y["Version"] for y in g if y["Version"]})),
+                     CorregidoEn=" | ".join(sorted({y["CorregidoEn"] for y in g if y["CorregidoEn"]})), NumRutas=len(rutas), Donde=" | ".join(rutas),
+                     Fuente=" | ".join(sorted({y["Fuente"] for y in g})), URL=g[0]["URL"], Nota=next((y["Nota"] for y in g if y["Nota"]), "")))
+CVEU.sort(key=lambda x: (SEVORD.get(x["SeveridadContexto"], 4), SEVORD.get(x["Severidad"], 4), x["Componente"], x["CVE"]))
+cvecnt = Counter(x["Severidad"] for x in CVEU); ctxcnt = Counter(x["SeveridadContexto"] for x in CVEU)
 with open(os.path.join(OUT, "cves.csv"), "w", newline="", encoding="utf-8-sig") as fh:
-    w = csv.DictWriter(fh, fieldnames=["CVE", "Severidad", "Componente", "Version", "CorregidoEn", "Donde", "Fuente", "URL", "Nota"]); w.writeheader(); w.writerows(CVES)
-if CVES:
-    L.append(f"CVEs CONOCIDAS: {len(CVES)} ({cvecnt['CRITICAL']} críticas, {cvecnt['HIGH']} altas, {cvecnt['MEDIUM']} medias, {cvecnt['LOW']} bajas) - detalle en cves.csv")
+    w = csv.DictWriter(fh, fieldnames=["CVE", "Severidad", "SeveridadContexto", "Contexto", "Componente", "Version", "CorregidoEn", "NumRutas", "Donde", "Fuente", "URL", "Nota"])
+    w.writeheader(); w.writerows(CVEU)
+def cnt_txt(cc): return ", ".join(f"{cc[k]} {v}" for k, v in SEVES.items())
+if CVEU:
+    L.append(f"CVEs CONOCIDAS: {len(CVEU)} distintas. Severidad nominal: {cnt_txt(cvecnt)}. En contexto: {cnt_txt(ctxcnt)}. Detalle en cves.csv")
     comp = {}
-    for x in CVES: comp.setdefault((x["Componente"], x["Version"]), []).append(x)
-    for (cn, vv), g in comp.items():
-        cc = Counter(y["Severidad"] for y in g)
-        L.append(f"  - {cn} {vv}: {len(g)} CVEs ({cc['CRITICAL']} C / {cc['HIGH']} A / {cc['MEDIUM']} M / {cc['LOW']} B). Corregido en: {g[0]['CorregidoEn'] or '-'}")
+    for x in CVEU: comp.setdefault(x["Componente"], []).append(x)
+    for cn, g in comp.items():
+        cc = Counter(y["SeveridadContexto"] for y in g)
+        L.append(f"  - {cn} ({g[0]['Version'] or '-'}): {len(g)} CVEs, en contexto {cc['CRITICAL']} C / {cc['HIGH']} A / {cc['MEDIUM']} M / {cc['LOW']} B. {g[0]['Contexto']}. Corregido en: {g[0]['CorregidoEn'] or '-'}")
         L.append(f"      {short([y['CVE'] for y in g], 8)}")
     L.append("")
 for cat in cats:
@@ -956,7 +1019,7 @@ table{{border-collapse:collapse;width:100%;font-size:13px}}th{{background:#37474
 </style></head><body><h1>SNITCH &middot; el chivato</h1>
 <div class="sub">{E(titulo)} &middot; {HOY:%Y-%m-%d %H:%M} &middot; {E(os.uname().nodename)}</div>
 <div class="card"><p class="ver">{E(ver)}</p>
-<p><span class="b MALO">MALO {len(mCore)}</span>{(' <span class="e">(+' + str(len(mExtra)) + ' en herramientas de soporte)</span>') if mExtra else ''} <span class="b PRECAUCION">PRECAUCIÓN {nP}</span> &nbsp; CVEs: <b>{len(CVES)}</b> ({cvecnt['CRITICAL']} críticas, {cvecnt['HIGH']} altas, {cvecnt['MEDIUM']} medias, {cvecnt['LOW']} bajas)</p>
+<p><span class="b MALO">MALO {len(mCore)}</span>{(' <span class="e">(+' + str(len(mExtra)) + ' en herramientas de soporte)</span>') if mExtra else ''} <span class="b PRECAUCION">PRECAUCIÓN {nP}</span> &nbsp; CVEs distintas: <b>{len(CVEU)}</b>. En contexto: {cnt_txt(ctxcnt)} <span class="e">(nominal: {cnt_txt(cvecnt)})</span></p>
 {('<p><b>Cobertura:</b> ' + E(cob) + '</p>') if cob else ''}<p style="color:#888">El veredicto final lo pone el analista. Detalle completo (contexto y controles correctos) en 00_INFORME.txt y hallazgos.csv.</p></div>"""]
 for quien, titulo_t in (("Proveedor", "Lo tiene que corregir el proveedor"), ("Nosotros", "Lo corregimos nosotros (instalación y configuración)")):
     rows = [f for f in corr if resp(f) == quien]
@@ -965,11 +1028,15 @@ for quien, titulo_t in (("Proveedor", "Lo tiene que corregir el proveedor"), ("N
     for f in rows:
         H.append(f'<tr><td><span class="b {f["Nivel"]}">{NTXT[f["Nivel"]]}</span>' + (f'<div class="e" style="margin-top:4px">{TAG[f["Alcance"]]}</div>' if f["Alcance"] in TAG else '') + f'</td><td>{E(f["Frase"])}' + (f'<div class="e">{E(f["Evidencia"][:400])}</div>' if f["Evidencia"] else "") + f'</td><td>{E(f["Accion"])}</td></tr>')
     H.append("</table></div>")
-if CVES:
-    H.append(f'<div class="card"><h2>CVEs conocidas ({len(CVES)})</h2><table><tr><th>CVE</th><th>Severidad</th><th>Componente</th><th>Instalada</th><th>Corregida en</th><th>Dónde</th><th>Fuente</th></tr>')
-    for x in CVES:
+if CVEU:
+    H.append(f'<div class="card"><h2>CVEs conocidas ({len(CVEU)} distintas)</h2><p class="e">"En contexto" baja la severidad cuando la CVE está en algo que no se despliega o necesita una configuración que el kit no trae. La nominal es la de la base de datos.</p><table><tr><th>CVE</th><th>En contexto</th><th>Nominal</th><th>Componente</th><th>Instalada</th><th>Corregida en</th><th>Dónde</th><th>Fuente</th></tr>')
+    for x in CVEU:
         cid = f'<a href="{E(x["URL"])}">{E(x["CVE"])}</a>' if x["URL"] else E(x["CVE"])
-        H.append(f'<tr><td>{cid}' + (f'<div class="e">{E(x["Nota"])}</div>' if x["Nota"] else "") + f'</td><td><span class="sv" style="background:{SEVCOL.get(x["Severidad"], "#9e9e9e")}">{E(x["Severidad"])}</span></td><td>{E(x["Componente"])}</td><td>{E(x["Version"])}</td><td>{E(x["CorregidoEn"])}</td><td class="e">{E(x["Donde"])}</td><td>{E(x["Fuente"])}</td></tr>')
+        donde = E(x["Donde"][:500]) + (f' <b>({x["NumRutas"]} rutas)</b>' if x["NumRutas"] > 1 else "")
+        H.append(f'<tr><td>{cid}' + (f'<div class="e">{E(x["Nota"])}</div>' if x["Nota"] else "") +
+                 f'</td><td><span class="sv" style="background:{SEVCOL.get(x["SeveridadContexto"], "#9e9e9e")}">{E(x["SeveridadContexto"])}</span><div class="e">{E(x["Contexto"])}</div></td>'
+                 f'<td><span class="sv" style="background:{SEVCOL.get(x["Severidad"], "#9e9e9e")};opacity:.6">{E(x["Severidad"])}</span></td>'
+                 f'<td>{E(x["Componente"])}</td><td>{E(x["Version"])}</td><td>{E(x["CorregidoEn"])}</td><td class="e">{donde}</td><td>{E(x["Fuente"])}</td></tr>')
     H.append("</table></div>")
 else:
     H.append('<div class="card"><h2>CVEs conocidas</h2><p>No se han encontrado CVEs en los componentes que SNITCH sabe cruzar (librerías con manifiesto vía Trivy, drivers vulnerables, log4j). Los binarios nativos sin manifiesto no se cruzan con CVEs.</p></div>')
