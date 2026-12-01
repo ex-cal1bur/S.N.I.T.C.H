@@ -63,11 +63,16 @@ $Hoy = Get-Date
 # =====================================================================
 $Findings   = New-Object System.Collections.Generic.List[object]
 $Cves       = New-Object System.Collections.Generic.List[object]
-function Add-Cve($cve, $sev, $comp, $ver, $fix, $donde, $fuente, $url, $nota) {
+function Add-Cve($cve, $sev, $comp, $ver, $fix, $donde, $fuente, $url, $nota, $abs) {
     if (-not $url) { if ($cve -like 'CVE-*') { $url = "https://nvd.nist.gov/vuln/detail/$cve" } elseif ($cve -like 'GHSA-*') { $url = "https://github.com/advisories/$cve" } }
     $sv = ([string]$sev).ToUpper(); if (-not $sv) { $sv = 'UNKNOWN' }
-    $Cves.Add([pscustomobject]@{ CVE=$cve; Severidad=$sv; Componente=$comp; Version=$ver; CorregidoEn=$fix; Donde=$donde; Fuente=$fuente; URL=$url; Nota=$nota })
+    if ($abs) { $donde = (Get-Chain $abs).Logica }
+    $Cves.Add([pscustomobject]@{ CVE=$cve; Severidad=$sv; Componente=$comp; Version=$ver; CorregidoEn=$fix; Donde=$donde; Fuente=$fuente; URL=$url; Nota=$nota; Abs=$abs })
 }
+# Falsos positivos conocidos de antivirus: SHA256 -> motivo. Ampliable con %USERPROFILE%\.snitch\fp_conocidos.csv (SHA256,Nombre,Motivo)
+$KnownFp = @{ '0C5F9C7041D9133BE7FB247567FD1A25676C3D0A127499DF4322CA2AC2C4E2C2' = 'amcap.exe, ejemplo de captura de vídeo del SDK de DirectX 8.0 (Microsoft, 2001); firma genérica Agent' }
+$fpCsv = Join-Path $env:USERPROFILE '.snitch\fp_conocidos.csv'
+if ($env:USERPROFILE -and (Test-Path -LiteralPath $fpCsv)) { foreach ($r in (Import-Csv -LiteralPath $fpCsv)) { if ($r.SHA256) { $KnownFp[$r.SHA256.Trim().ToUpper()] = ("$($r.Nombre): $($r.Motivo)").Trim(': ') } } }
 $DrvCve = @{ 'iqvw64e.sys'=@(,@('CVE-2015-2291','HIGH')); 'iqvw64.sys'=@(,@('CVE-2015-2291','HIGH')); 'rtcore64.sys'=@(,@('CVE-2019-16098','HIGH'))
              'dbutil_2_3.sys'=@(,@('CVE-2021-21551','HIGH')); 'gdrv.sys'=@(,@('CVE-2018-19320','CRITICAL')); 'aswarpot.sys'=@(,@('CVE-2022-26522','HIGH')) }
 $NivelOrden = @{ 'MALO'=0; 'PRECAUCION'=1; 'INFO'=2; 'BIEN'=3 }
@@ -96,7 +101,9 @@ function Get-Chain($p) {
         $src = $ExtSrc[$top]; if (-not $src) { break }
         $parts = @($p.Substring($top.Length).TrimStart($Sep)) + $parts; $srcs = @($src) + $srcs; $p = $src
     }
-    $base = $p; if ($Target -and $p -and $p.StartsWith($Target, [StringComparison]::OrdinalIgnoreCase)) { $base = $p.Substring($Target.Length).TrimStart($Sep) }
+    $base = $p
+    if ($Target -and $p -and $p.StartsWith("$Target$Sep", [StringComparison]::OrdinalIgnoreCase)) { $base = $p.Substring($Target.Length).TrimStart($Sep) }
+    elseif ($OutDir -and $p -and $p.StartsWith("$OutDir$Sep", [StringComparison]::OrdinalIgnoreCase)) { $base = $p.Substring($OutDir.Length).TrimStart($Sep) }
     return [pscustomobject]@{ Logica = (((@($base) + $parts) -join '/') -replace '\\','/'); Srcs = $srcs }
 }
 $MsRedist = '(?i)(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)'
@@ -337,14 +344,38 @@ function Write-Report($titulo, $cobertura) {
         [void]$txt.AppendLine("")
     }
     $SevOrd = @{ 'CRITICAL'=0; 'HIGH'=1; 'MEDIUM'=2; 'LOW'=3; 'UNKNOWN'=4 }
-    $cvL = @($Cves | Sort-Object @{E={ $SevOrd[$_.Severidad] }}, Componente, CVE)
-    $cc = @{}; foreach ($k in $SevOrd.Keys) { $cc[$k] = @($cvL | Where-Object Severidad -eq $k).Count }
+    $SevEs = [ordered]@{ 'CRITICAL'='críticas'; 'HIGH'='altas'; 'MEDIUM'='medias'; 'LOW'='bajas' }
+    $CveCond = @{ 'CVE-2019-17571'='solo si se usa el SocketServer de log4j'; 'CVE-2022-23305'='solo con JDBCAppender configurado'; 'CVE-2022-23302'='solo con JMSSink configurado'; 'CVE-2022-23307'='solo si se usa Chainsaw'; 'CVE-2021-4104'='solo con JMSAppender configurado' }
+    foreach ($x in $Cves) {
+        $k = $KCore; $lg = ''
+        if ($x.Abs) { $k = Get-Kind $x.Abs; $lg = "/$((Get-Chain $x.Abs).Logica)/" }
+        $sc = $x.Severidad; $ct = 'se instala con el software'
+        if ($k -eq $KSop) { $sc = 'LOW'; $ct = 'herramienta de soporte: no se despliega' }
+        elseif ($lg -match '(?i)/(Polybase|DTS|Extensibility|SSMS|Management Studio)/') { $sc = 'LOW'; $ct = 'componente opcional de SQL Server: normalmente no se instala' }
+        elseif ($CveCond.ContainsKey($x.CVE)) { if ($SevOrd[$sc] -lt $SevOrd['MEDIUM']) { $sc = 'MEDIUM' }; $ct = "$($CveCond[$x.CVE]); el kit no trae esa configuración" }
+        elseif ($k -eq $KDepNR) { $ct = 'dependencia que ningún script menciona: confirmar si se instala' }
+        elseif ($k -eq $KDep) { $ct = 'dependencia que despliega el instalador' }
+        $x | Add-Member -NotePropertyName SevCtx -NotePropertyValue $sc -Force
+        $x | Add-Member -NotePropertyName Ctx -NotePropertyValue $ct -Force
+    }
+    $cvL = @(foreach ($g in ($Cves | Group-Object { if ($_.CVE -like 'BYOVD*') { "$($_.CVE)|$($_.Componente)" } else { $_.CVE } })) {
+        $gg = $g.Group; $top = $gg | Sort-Object @{E={ $SevOrd[$_.SevCtx] }}, @{E={ $SevOrd[$_.Severidad] }} | Select-Object -First 1
+        $rutas = @($gg | ForEach-Object Donde | Where-Object { $_ } | Sort-Object -Unique)
+        [pscustomobject]@{ CVE=$gg[0].CVE; Severidad=($gg | Sort-Object @{E={ $SevOrd[$_.Severidad] }} | Select-Object -First 1).Severidad
+            SeveridadContexto=$top.SevCtx; Contexto=$top.Ctx
+            Componente=(($gg | ForEach-Object Componente | Sort-Object -Unique) -join ' | '); Version=(($gg | ForEach-Object Version | Where-Object { $_ } | Sort-Object -Unique) -join ' | ')
+            CorregidoEn=(($gg | ForEach-Object CorregidoEn | Where-Object { $_ } | Sort-Object -Unique) -join ' | '); NumRutas=$rutas.Count; Donde=($rutas -join ' | ')
+            Fuente=(($gg | ForEach-Object Fuente | Sort-Object -Unique) -join ' | '); URL=$gg[0].URL; Nota=(($gg | ForEach-Object Nota | Where-Object { $_ } | Select-Object -First 1)) }
+    })
+    $cvL = @($cvL | Sort-Object @{E={ $SevOrd[$_.SeveridadContexto] }}, @{E={ $SevOrd[$_.Severidad] }}, Componente, CVE)
+    $cc = @{}; $cx = @{}; foreach ($k in $SevOrd.Keys) { $cc[$k] = @($cvL | Where-Object Severidad -eq $k).Count; $cx[$k] = @($cvL | Where-Object SeveridadContexto -eq $k).Count }
+    $cntTxt = { param($h) (($SevEs.Keys | ForEach-Object { "$($h[$_]) $($SevEs[$_])" }) -join ', ') }
     if ($cvL.Count) {
         $cvL | Export-Csv (Join-Path $OutDir "cves.csv") -NoTypeInformation -Encoding UTF8
-        [void]$txt.AppendLine("CVEs CONOCIDAS: $($cvL.Count) ($($cc['CRITICAL']) críticas, $($cc['HIGH']) altas, $($cc['MEDIUM']) medias, $($cc['LOW']) bajas) - detalle en cves.csv")
-        foreach ($g in ($cvL | Group-Object Componente, Version)) {
+        [void]$txt.AppendLine("CVEs CONOCIDAS: $($cvL.Count) distintas. Severidad nominal: $(& $cntTxt $cc). En contexto: $(& $cntTxt $cx). Detalle en cves.csv")
+        foreach ($g in ($cvL | Group-Object Componente)) {
             $x = $g.Group
-            [void]$txt.AppendLine(("  - {0} {1}: {2} CVEs ({3} C / {4} A / {5} M / {6} B). Corregido en: {7}" -f $x[0].Componente, $x[0].Version, $x.Count, @($x | Where-Object Severidad -eq 'CRITICAL').Count, @($x | Where-Object Severidad -eq 'HIGH').Count, @($x | Where-Object Severidad -eq 'MEDIUM').Count, @($x | Where-Object Severidad -eq 'LOW').Count, $(if ($x[0].CorregidoEn) { $x[0].CorregidoEn } else { '-' })))
+            [void]$txt.AppendLine(("  - {0} ({1}): {2} CVEs, en contexto {3} C / {4} A / {5} M / {6} B. {7}. Corregido en: {8}" -f $x[0].Componente, $(if ($x[0].Version) { $x[0].Version } else { '-' }), $x.Count, @($x | Where-Object SeveridadContexto -eq 'CRITICAL').Count, @($x | Where-Object SeveridadContexto -eq 'HIGH').Count, @($x | Where-Object SeveridadContexto -eq 'MEDIUM').Count, @($x | Where-Object SeveridadContexto -eq 'LOW').Count, $x[0].Contexto, $(if ($x[0].CorregidoEn) { $x[0].CorregidoEn } else { '-' })))
             [void]$txt.AppendLine("      $(Short ($x | ForEach-Object { $_.CVE }) 8)")
         }
         [void]$txt.AppendLine("")
@@ -375,7 +406,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}th{background:#37474f;c
 </style></head><body><h1>SNITCH &middot; el chivato</h1>
 <div class="sub">$(& $E $titulo) &middot; $(Get-Date -Format 'yyyy-MM-dd HH:mm') &middot; $env:COMPUTERNAME &middot; modo $Mode</div>
 <div class="card"><p class="ver">$(& $E $ver)</p>
-<p><span class="b MALO">MALO $mCore</span>$(if ($mExtra) { " <span class=""e"">(+$mExtra en herramientas de soporte)</span>" }) <span class="b PRECAUCION">PRECAUCIÓN $nP</span>$(if ($Mode -eq 'Static') { " &nbsp; CVEs: <b>$($cvL.Count)</b> ($($cc['CRITICAL']) críticas, $($cc['HIGH']) altas, $($cc['MEDIUM']) medias, $($cc['LOW']) bajas)" })</p>
+<p><span class="b MALO">MALO $mCore</span>$(if ($mExtra) { " <span class=""e"">(+$mExtra en herramientas de soporte)</span>" }) <span class="b PRECAUCION">PRECAUCIÓN $nP</span>$(if ($Mode -eq 'Static') { " &nbsp; CVEs distintas: <b>$($cvL.Count)</b>. En contexto: $(& $cntTxt $cx) <span class=""e"">(nominal: $(& $cntTxt $cc))</span>" })</p>
 $(if ($cobertura) { "<p><b>Cobertura:</b> " + (& $E $cobertura) + "</p>" })<p style="color:#888">El veredicto final lo pone el analista. Detalle completo (contexto y controles correctos) en 00_INFORME.txt y hallazgos.csv.</p></div>
 "@)
     foreach ($q in @(@('Proveedor','Lo tiene que corregir el proveedor'), @('Nosotros','Lo corregimos nosotros (instalación y configuración)'))) {
@@ -391,11 +422,12 @@ $(if ($cobertura) { "<p><b>Cobertura:</b> " + (& $E $cobertura) + "</p>" })<p st
     }
     if ($Mode -eq 'Static') {
         if ($cvL.Count) {
-            [void]$h.Append("<div class=""card""><h2>CVEs conocidas ($($cvL.Count))</h2><table><tr><th>CVE</th><th>Severidad</th><th>Componente</th><th>Instalada</th><th>Corregida en</th><th>Dónde</th><th>Fuente</th></tr>")
+            [void]$h.Append("<div class=""card""><h2>CVEs conocidas ($($cvL.Count) distintas)</h2><p class=""e"">'En contexto' baja la severidad cuando la CVE está en algo que no se despliega o necesita una configuración que el kit no trae. La nominal es la de la base de datos.</p><table><tr><th>CVE</th><th>En contexto</th><th>Nominal</th><th>Componente</th><th>Instalada</th><th>Corregida en</th><th>Dónde</th><th>Fuente</th></tr>")
             foreach ($x in $cvL) {
                 $cid = & $E $x.CVE; if ($x.URL) { $cid = "<a href=""$(& $E $x.URL)"">$cid</a>" }
                 $nt = ''; if ($x.Nota) { $nt = "<div class=""e"">$(& $E $x.Nota)</div>" }
-                [void]$h.Append("<tr><td>$cid$nt</td><td><span class=""sv"" style=""background:$($SevCol[$x.Severidad])"">$($x.Severidad)</span></td><td>$(& $E $x.Componente)</td><td>$(& $E $x.Version)</td><td>$(& $E $x.CorregidoEn)</td><td class=""e"">$(& $E $x.Donde)</td><td>$(& $E $x.Fuente)</td></tr>")
+                $dn = [string]$x.Donde; if ($dn.Length -gt 500) { $dn = $dn.Substring(0, 500) }; $dn = & $E $dn; if ($x.NumRutas -gt 1) { $dn += " <b>($($x.NumRutas) rutas)</b>" }
+                [void]$h.Append("<tr><td>$cid$nt</td><td><span class=""sv"" style=""background:$($SevCol[$x.SeveridadContexto])"">$($x.SeveridadContexto)</span><div class=""e"">$(& $E $x.Contexto)</div></td><td><span class=""sv"" style=""background:$($SevCol[$x.Severidad]);opacity:.6"">$($x.Severidad)</span></td><td>$(& $E $x.Componente)</td><td>$(& $E $x.Version)</td><td>$(& $E $x.CorregidoEn)</td><td class=""e"">$dn</td><td>$(& $E $x.Fuente)</td></tr>")
             }
             [void]$h.Append("</table></div>")
         } else { [void]$h.Append('<div class="card"><h2>CVEs conocidas</h2><p>No se han encontrado CVEs en los componentes que SNITCH sabe cruzar (librerías con manifiesto vía Trivy, drivers vulnerables, log4j). Los binarios nativos sin manifiesto no se cruzan con CVEs.</p></div>') }
@@ -1020,8 +1052,8 @@ else {
         $lst = $DrvCve[$d.Nombre.ToLower()]
         $lid = ''; $pos = $lolDb.Txt.IndexOf($d.SHA256.ToLower()); if ($pos -lt 0) { $pos = $lolDb.Txt.IndexOf($d.SHA256) }
         if ($pos -gt 0) { $ip = $lolDb.Txt.LastIndexOf('"Id"', $pos); if ($ip -ge 0 -and $lolDb.Txt.Substring($ip, 60) -match '"Id"\s*:\s*"([0-9a-f-]{36})"') { $lid = $Matches[1] } }
-        if ($lst) { foreach ($c in $lst) { Add-Cve $c[0] $c[1] "Driver $($d.Nombre) ($($d.Company))" $d.Version "no instalar / versión corregida del fabricante" (Rel $d.Ruta) 'loldrivers' $null 'Driver vulnerable conocido (BYOVD)' } }
-        else { $u = $null; if ($lid) { $u = "https://www.loldrivers.io/drivers/$lid/" }; Add-Cve 'BYOVD (sin CVE)' 'HIGH' "Driver $($d.Nombre) ($($d.Company))" $d.Version '' (Rel $d.Ruta) 'loldrivers' $u 'Listado en loldrivers sin CVE asignada' }
+        if ($lst) { foreach ($c in $lst) { Add-Cve $c[0] $c[1] "Driver $($d.Nombre) ($($d.Company))" $d.Version "no instalar / versión corregida del fabricante" (Rel $d.Ruta) 'loldrivers' $null 'Driver vulnerable conocido (BYOVD)' $d.Ruta } }
+        else { $u = $null; if ($lid) { $u = "https://www.loldrivers.io/drivers/$lid/" }; Add-Cve 'BYOVD (sin CVE)' 'HIGH' "Driver $($d.Nombre) ($($d.Company))" $d.Version '' (Rel $d.Ruta) 'loldrivers' $u 'Listado en loldrivers sin CVE asignada' $d.Ruta }
     }
     if (-not $lolDb.Ok) { }
     elseif ($hits.Count) { $script:NF = @($hits | ForEach-Object Ruta); Add-F 'MALO' "$($hits.Count) drivers son drivers VULNERABLES conocidos (loldrivers/BYOVD): sirven a un atacante para desactivar el EDR desde el kernel." "No instalar el paquete que trae estos drivers; si hace falta, pedir versión corregida y bloquear sus hashes en el EDR." (Short ($hits | ForEach-Object { Rel $_.Ruta })) }
@@ -1117,10 +1149,10 @@ $jars = @($allFiles | Where-Object { $_.F.Name -match '^log4j' })
 $l4s = @($jars | Where-Object { $_.F.Name -match '^log4j-core-2\.(\d|1[0-6])(\.\d+)*\.jar$' -or $_.F.Name -match '^log4j-core-2\.17\.0\.jar$' })
 $l41 = @($jars | Where-Object { $_.F.Name -match '^log4j-1\.' })
 foreach ($j in $l4s) { foreach ($c in @(@('CVE-2021-44228','CRITICAL'),@('CVE-2021-45046','CRITICAL'),@('CVE-2021-45105','MEDIUM'),@('CVE-2021-44832','MEDIUM'))) {
-    Add-Cve $c[0] $c[1] 'Apache log4j-core' ($j.F.Name -replace '^log4j-core-|\.jar$','') '2.17.1' (Rel $j.F.FullName) 'regla SNITCH' $null '' } }
+    Add-Cve $c[0] $c[1] 'Apache log4j-core' ($j.F.Name -replace '^log4j-core-|\.jar$','') '2.17.1' (Rel $j.F.FullName) 'regla SNITCH' $null '' $j.F.FullName } }
 foreach ($j in $l41) { $nt = ''; if ($j.F.FullName -match '\\(DTS|Polybase)\\') { $nt = 'Solo en componente opcional de SQL Server' }
     foreach ($c in @(@('CVE-2019-17571','CRITICAL'),@('CVE-2022-23305','CRITICAL'),@('CVE-2022-23302','HIGH'),@('CVE-2022-23307','HIGH'),@('CVE-2021-4104','HIGH'))) {
-    Add-Cve $c[0] $c[1] 'Apache log4j 1.x (sin soporte)' ($j.F.Name -replace '^log4j-|\.jar$','') 'migrar a log4j 2.17.1+ / reload4j' (Rel $j.F.FullName) 'regla SNITCH' $null $nt } }
+    Add-Cve $c[0] $c[1] 'Apache log4j 1.x (sin soporte)' ($j.F.Name -replace '^log4j-|\.jar$','') 'migrar a log4j 2.17.1+ / reload4j' (Rel $j.F.FullName) 'regla SNITCH' $null $nt $j.F.FullName } }
 if ($l4s.Count) { Add-F 'MALO' "Incluye log4j-core vulnerable a Log4Shell (CVE-2021-44228 y siguientes)." "Exigir log4j 2.17.1 o superior." (Short ($l4s | ForEach-Object { Rel $_.F.FullName })) }
 if ($l41.Count) {
     $opt = @($l41 | Where-Object { $_.F.FullName -match '\\(DTS|Polybase)\\' })
@@ -1163,7 +1195,7 @@ if ($T.trivy -and -not $NoTrivy) {
     }
     $tv = @($tv | Sort-Object Target, Pkg, Ver, CVE -Unique); $tsec = @($tsec | Sort-Object Target, Regla -Unique)
     [void](Save-Csv $tv "trivy_vulns.csv"); [void](Save-Csv $tsec "trivy_secretos.csv")
-    foreach ($v in $tv) { Add-Cve $v.CVE $v.Sev $v.Pkg $v.Ver $v.Fix $v.Target 'Trivy' $v.URL $v.Titulo }
+    foreach ($v in $tv) { Add-Cve $v.CVE $v.Sev $v.Pkg $v.Ver $v.Fix $v.Target 'Trivy' $v.URL $v.Titulo $v.Abs }
     if (-not (Get-ChildItem $RawDir -Filter 'trivy_*.json' -ErrorAction Ignore)) { Add-F 'PRECAUCION' "Trivy no ha generado resultados (¿sin base de datos de vulnerabilidades o sin internet?)." "Ejecutar 'trivy fs --download-db-only' con internet una vez y repetir con -TrivyOffline." $null }
     elseif (-not $tv.Count) { Add-F 'BIEN' "Trivy no encuentra CVEs en las librerías que reconoce (.NET deps.json, Java, npm, Python)." $null $null }
     else {
@@ -1270,12 +1302,23 @@ if (-not $NoStrings) {
               'descarga de ficheros de internet'='URLDownloadToFile|InternetOpenUrl'
               'detección de depuradores'='IsDebuggerPresent|CheckRemoteDebuggerPresent' }
     $urls = @{}; $ips = @{}; $apiHits = @{}
+    function NVer($v) { return ((@($v.Trim() -split '[.,]\s*') | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [string][int64]$_ }) -join '.') }
+    $AllVers = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($x in $peData) { foreach ($v in @($x.Version, $x.FileVersion, $x.ProductVersion)) { foreach ($mv in [regex]::Matches([string]$v, '\d+(?:[.,]\s?\d+){1,3}')) { [void]$AllVers.Add((NVer $mv.Value)) } } }
+    $verCtx = [regex]'(?i)(ver(sion)?|build|rev(ision)?|\bv|release|driverver)[\s:=._,-]*$|,\s*$'
+    function Test-VerLike($ip, $text, $idx, $pe) {
+        $n = NVer $ip; if ($AllVers.Contains($n)) { return $true }
+        $mm = (($n -split '\.')[0..1]) -join '.'
+        foreach ($v in @($pe.Version, $pe.FileVersion, $pe.ProductVersion)) { if ($v -and (NVer $v).StartsWith("$mm.")) { return $true } }
+        $st = [Math]::Max(0, $idx - 32); $before = ($text.Substring($st, $idx - $st) -replace "`0", '').TrimEnd()
+        return $verCtx.IsMatch($before)
+    }
     foreach ($p in @($peData | Where-Object { $_.Clase -ne 'Microsoft' -and $_.Bytes -lt 64MB })) {
         try { $b = [IO.File]::ReadAllBytes($p.Ruta) } catch { continue }
         $t1 = $latin.GetString($b); $t2 = $uni.GetString($b)
         foreach ($t in @($t1, $t2)) {
             foreach ($m in $reUrl.Matches($t)) { $v = $m.Value.TrimEnd('.', ',', ')', ';', "'"); if ($noise.IsMatch($v)) { continue }; if (-not $urls[$v]) { $urls[$v] = @{} }; $urls[$v][$p.Nombre] = 1 }
-            foreach ($m in $reIp.Matches($t)) { $v = $m.Value; if (-not $ips[$v]) { $ips[$v] = @{} }; $ips[$v][$p.Nombre] = 1 }
+            foreach ($m in $reIp.Matches($t)) { $v = $m.Value; if (Test-VerLike $v $t $m.Index $p) { continue }; if (-not $ips[$v]) { $ips[$v] = @{} }; $ips[$v][$p.Nombre] = 1 }
         }
         if ($p.Clase -eq 'Fabricante') { foreach ($k in $api.Keys) { if ($t1 -match $api[$k]) { if (-not $apiHits[$k]) { $apiHits[$k] = @() }; $apiHits[$k] += $p.Nombre } } }
     }
@@ -1319,16 +1362,23 @@ if ($T.clamscan -and -not $NoClam) {
     $scanned = ($clamOut | Where-Object { $_ -match '^Scanned files:\s*(\d+)' } | ForEach-Object { [int]($_ -replace '\D','') } | Measure-Object -Sum).Sum
     if ($clamOut -match 'No supported database files found|cli_loaddb') { Add-F 'PRECAUCION' "ClamAV no tiene base de firmas: el escaneo no se ha hecho." "Ejecutar freshclam (o copiar main.cvd/daily.cvd/bytecode.cvd a la carpeta database de ClamAV) y repetir." $null }
     elseif ($found.Count) {
-        $reales = @(); $dudosos = @()
+        $reales = @(); $dudosos = @(); $conocidos = @()
         foreach ($l in ($found | Select-Object -Unique)) {
             if ($l -notmatch '^(.*): (\S+) FOUND$') { continue }
             $fp = $Matches[1]; $sig = $Matches[2]; $pe = $PeByPath[$fp]
+            $hh = Get-H $fp; if ($KnownFp.ContainsKey($hh)) { $conocidos += [pscustomobject]@{ Ruta=$fp; Sig=$sig; Hash=$hh; Motivo=$KnownFp[$hh] }; continue }
             $ms = $pe -and ($pe.Clase -eq 'Microsoft' -or $pe.Company -match '(?i)microsoft')
             $gen = $sig -match '(?i)\.(Agent|Heur\w*|Generic|Gen|Packed|PUA|Malware)[.-]|Heuristics?\.'
             $o = [pscustomobject]@{ Ruta=$fp; Sig=$sig; PE=$pe }
             if ($gen -and ($ms -or ($pe -and $pe.Firma -eq 'Valid'))) { $dudosos += $o } else { $reales += $o }
         }
         if ($reales.Count) { $script:NF = @($reales | ForEach-Object Ruta); Add-F 'MALO' "ClamAV detecta $($reales.Count) ficheros como malware: $(Short ($reales | ForEach-Object Sig) 3)." "No instalar. Detonar esos ficheros en un sandbox y confirmar con el proveedor (puede ser un falso positivo de empaquetador)." (Short ($reales | ForEach-Object { (Get-Chain $_.Ruta).Logica }) 4) }
+        foreach ($g in ($conocidos | Group-Object Hash)) {
+            $x = $g.Group[0]; $copias = ''; if ($g.Count -gt 1) { $copias = " ($($g.Count) copias)" }
+            $script:NF = @($g.Group | ForEach-Object Ruta)
+            Add-F 'INFO' "ClamAV marca $(Split-Path $x.Ruta -Leaf)$copias con $($x.Sig), pero es un falso positivo conocido: $($x.Motivo)." $null "SHA256 $($x.Hash) | $(Short ($g.Group | ForEach-Object { (Get-Chain $_.Ruta).Logica }) 4) | raw\clamav.txt es la salida cruda de ClamAV y lo sigue listando"
+        }
+        if ($conocidos.Count -and -not $reales.Count -and -not $dudosos.Count) { Add-F 'BIEN' "Quitando los falsos positivos conocidos, ClamAV no detecta malware en $scanned ficheros." $null $null }
         foreach ($x in $dudosos) {
             $desc = $x.PE.Producto; if (-not $desc) { $desc = $x.PE.Company }; if ($x.PE.Compilado) { $desc += ", $($x.PE.Compilado)" }
             $script:NF = @($x.Ruta); Add-F 'PRECAUCION' "A CONFIRMAR: ClamAV marca $(Split-Path $x.Ruta -Leaf) ($desc) con una firma genérica ($($x.Sig)). Huele a falso positivo." "Consultar el SHA256 $($x.PE.SHA256) en VirusTotal; aunque salga limpio, si no hace falta para el software, no desplegarlo." (Get-Chain $x.Ruta).Logica
