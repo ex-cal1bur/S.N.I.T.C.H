@@ -47,6 +47,7 @@ ap.add_argument("--no-trivy", action="store_true")
 ap.add_argument("--trivy-offline", action="store_true")
 ap.add_argument("--no-strings", action="store_true")
 ap.add_argument("--no-color", action="store_true")
+ap.add_argument("--optional", help="regex extra de rutas que van en la entrega pero no se despliegan (p.ej. '3rdParty/Drivers')")
 A = ap.parse_args()
 if A.quick: A.no_clam = A.no_trivy = A.no_strings = True
 
@@ -64,13 +65,80 @@ if (OUT + "/").startswith(TARGET + "/"): sys.exit("La salida no puede estar dent
 RAW = os.path.join(OUT, "raw"); EXT = os.path.join(OUT, "extraido")
 os.makedirs(RAW, exist_ok=True)
 
-FINDINGS = []; CAT = ["General"]; ERRORS = []
+FINDINGS = []; CAT = ["General"]; ERRORS = []; CVES = []
+def add_cve(cve, sev, comp, ver, fix, donde, fuente, url=None, nota=""):
+    if not url:
+        url = f"https://nvd.nist.gov/vuln/detail/{cve}" if cve.startswith("CVE-") else (f"https://github.com/advisories/{cve}" if cve.startswith("GHSA-") else "")
+    CVES.append(dict(CVE=cve, Severidad=(sev or "UNKNOWN").upper(), Componente=comp, Version=ver or "", CorregidoEn=fix or "", Donde=donde or "", Fuente=fuente, URL=url, Nota=nota))
+DRV_CVE = {"iqvw64e.sys": [("CVE-2015-2291", "HIGH")], "iqvw64.sys": [("CVE-2015-2291", "HIGH")], "rtcore64.sys": [("CVE-2019-16098", "HIGH")],
+           "dbutil_2_3.sys": [("CVE-2021-21551", "HIGH")], "gdrv.sys": [("CVE-2018-19320", "CRITICAL")], "aswarpot.sys": [("CVE-2022-26522", "HIGH")]}
 def section(t):
     CAT[0] = t
     print(); print(c("90", "═" * 78)); print(c("1;35", "  " + t)); print(c("90", "═" * 78))
-def F(nivel, frase, accion=None, evid=None):
-    FINDINGS.append(dict(Nivel=nivel, Categoria=CAT[0], Frase=frase, Accion=accion or "", Evidencia=str(evid or "")))
-    print("  " + c(NCOL[nivel], f"[{NTXT[nivel]}]") + " " + frase)
+# Alcance: "Se instala" (núcleo del fabricante), "Dependencia" (terceros/Microsoft que el instalador menciona),
+# "Dependencia no referenciada" (terceros que ningún script menciona) y "Herramienta de soporte" (no se despliega).
+OPT_RX = (r"(?i)(^|/)(SysInternals[^/]*|Misc|Tools?|Utilities|Utils|Support|Manuals?|Docs?|Documentation|Extras?|Demos?|Samples?|"
+          r"Legacy|Old|WinXP|XP|Win2000|W2K)(/|$)|(windowsxp|xp_|mdac_typ|dotnetfx\.exe|NetFx20|dxsetup\.exe|wmp11|PRO2K3XP)")
+if A.optional: OPT_RX = OPT_RX + "|" + A.optional
+OPTIONAL = re.compile(OPT_RX)
+EXTSRC = {}      # carpeta de extracción -> paquete del que sale
+PE_BY_PATH = {}  # ruta -> registro PE (se rellena en la sección 3)
+def chain(p):
+    """Ruta lógica (paquete::interior) y lista de paquetes de los que sale el fichero."""
+    parts, srcs = [], []
+    for _ in range(6):
+        if not p.startswith(EXT + os.sep): break
+        top = os.path.join(EXT, os.path.relpath(p, EXT).split(os.sep)[0])
+        src = EXTSRC.get(top)
+        if not src: break
+        parts.insert(0, os.path.relpath(p, top)); srcs.insert(0, src); p = src
+    base = os.path.relpath(p, TARGET) if p.startswith(TARGET) else p
+    return "/".join([base] + parts), srcs
+MSREDIST = re.compile(r"(MSSQL|SQL\d{4}|SQLNCLI|SSMS|netfx|NDP\d|dotnetfx|vcredist|VC_redist|winsxs|PCUSOURCE|Microsoft SQL Server)", re.I)
+SOPORTE, DEP, DEPNR, CORE = "Herramienta de soporte", "Dependencia", "Dependencia no referenciada", "Se instala"
+_CORPUS = []
+def corpus():
+    """Texto de scripts/config del instalador (entrega + núcleo extraído), para saber qué paquetes se mencionan."""
+    if not _CORPUS:
+        parts = []
+        for p, _ in allf:
+            e = os.path.splitext(p)[1].lower()
+            if e not in {".bat", ".cmd", ".ini", ".iss", ".inf", ".xml", ".json", ".txt", ".ps1", ".vbs", ".config", ".nsi", ".lst", ".cfg", ".prq", ".sql"}: continue
+            try:
+                if os.path.getsize(p) > (2 << 20): continue
+                if p.startswith(EXT + os.sep) and any(dep_pkg(sp) for sp in chain(p)[1]): continue
+                parts.append(open(p, "rb").read().decode("utf-8", errors="ignore").replace("\x00", "").lower())
+            except Exception: pass
+        _CORPUS.append("\n".join(parts))
+    return _CORPUS[0]
+def dep_pkg(sp):
+    return (PE_BY_PATH.get(sp) or {}).get("Clase") in ("Tercero", "Microsoft") or bool(MSREDIST.search(sp))
+def referenced(sp):
+    n = os.path.basename(sp).lower(); st = os.path.splitext(n)[0]
+    c = corpus(); return n in c or (len(st) >= 5 and st in c)
+def is_optional(p):
+    return bool(OPTIONAL.search(chain(p)[0]))
+def kind(p):
+    lg, srcs = chain(p)
+    if OPTIONAL.search(lg): return SOPORTE
+    deps = [sp for sp in srcs if dep_pkg(sp)]
+    if MSREDIST.search(lg) and not deps: deps = [p]
+    if not deps and (PE_BY_PATH.get(p) or {}).get("Clase") == "Tercero": deps = [p]
+    if not deps: return CORE
+    if MSREDIST.search(lg) or any(referenced(sp) for sp in deps): return DEP
+    return DEPNR
+def alcance(files):
+    fl = [f for f in (files or []) if f]
+    if not fl: return "General"
+    ks = {kind(f) for f in fl}
+    for k in (CORE, DEP, DEPNR, SOPORTE):
+        if k in ks: return k
+TAG = {SOPORTE: "herramienta de soporte", DEP: "dependencia", DEPNR: "dependencia no referenciada"}
+def F(nivel, frase, accion=None, evid=None, files=None):
+    al = alcance(files)
+    if al == DEPNR and accion: accion += " Confirmar con el proveedor (o en el Footprint) si este paquete se instala: ningún script de la entrega lo menciona."
+    FINDINGS.append(dict(Nivel=nivel, Categoria=CAT[0], Frase=frase, Accion=accion or "", Evidencia=str(evid or ""), Alcance=al))
+    print("  " + c(NCOL[nivel], f"[{NTXT[nivel]}]") + (c("90", f" [{TAG[al]}]") if al in TAG else "") + " " + frase)
     if accion: print(c("90", f"         -> {accion}"))
     if evid and len(str(evid)) <= 220: print(c("90", f"         · {evid}"))
 def short(lst, n=5):
@@ -155,12 +223,19 @@ def lol_db():
                 with urllib.request.urlopen(u, timeout=120) as r: data = r.read()
                 if len(data) > 1 << 20: open(f, "wb").write(data); break
             except Exception: pass
-    db = dict(ok=False, hashes=set(), names=set(), fecha=None)
+    db = dict(ok=False, hashes=set(), names=set(), fecha=None, info={})
     if os.path.exists(f):
         t = open(f, encoding="utf-8", errors="ignore").read()
         db["hashes"] = {m.lower() for m in re.findall(r'"(?:SHA256|SHA1|MD5)"\s*:\s*"([0-9a-fA-F]{32,64})"', t)}
         db["names"] = {m.lower() for m in re.findall(r'"(?:Filename|OriginalFilename)"\s*:\s*"([^"]+\.sys)"', t)}
         db["ok"] = len(db["hashes"]) > 1000; db["fecha"] = datetime.datetime.fromtimestamp(os.path.getmtime(f))
+        try:
+            for e in json.loads(t):
+                cv = [x for x in (e.get("CVEs") or e.get("CVE") or []) if isinstance(x, str) and x.startswith("CVE-")]
+                for smp in e.get("KnownVulnerableSamples") or []:
+                    for k in ("SHA256", "SHA1", "MD5"):
+                        if smp.get(k): db["info"][smp[k].lower()] = (e.get("Id", ""), cv)
+        except Exception: pass
     return db
 
 # ---------------------------------------------------------------- 1. entrega
@@ -180,7 +255,10 @@ F("INFO", "En Linux no hay flujos alternativos NTFS (ADS) que revisar; si te imp
 section("2. Instaladores y paquetes")
 def pkg_type(p):
     e = os.path.splitext(p)[1].lower(); m = magic(p, 8)
-    if e == ".cab" and m[:4] == b"ISc(": return "IS-CAB"
+    if e == ".cab" and m[:4] == b"ISc(":
+        mm = re.match(r"(?i)^data(\d+)\.cab$", os.path.basename(p))
+        if mm and int(mm.group(1)) > 1 and os.path.exists(os.path.join(os.path.dirname(p), "data1.cab")): return None
+        return "IS-CAB"
     simple = {".msi": "MSI", ".msp": "MSP", ".cab": "CAB", ".zip": "ZIP", ".7z": "7Z", ".rar": "RAR", ".iso": "ISO",
               ".msix": "MSIX", ".appx": "MSIX", ".jar": "JAR", ".war": "JAR"}
     if e in simple: return simple[e]
@@ -249,6 +327,7 @@ for depth in (1, 2, 3):
         if not A.no_extract:
             dest = os.path.join(EXT, f"{depth}_{i:03d}_" + re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(p))[0])[:60])
             estado = expand(p, tipo, dest)
+            EXTSRC[dest] = p
             if estado.startswith("extraído"): nxt += list(walk(dest))
         pkgs.append(dict(Nivel=depth, Tipo=tipo, MB=round(os.path.getsize(p) / 1048576, 1), Estado=estado, Ruta=p))
     if A.no_extract or not nxt: break
@@ -291,7 +370,9 @@ for m in msis:
             props.append(dict(MSI=bn, Propiedad=r["Property"], Valor=r["Value"]))
 save_csv(svc, "msi_servicios.csv"); save_csv(cas, "msi_customactions.csv"); save_csv(props, "msi_propiedades_sensibles.csv")
 if msis and not T["msiinfo"]: F("INFO", "Sin msitools no se leen las tablas internas de los MSI (servicios que instalan, scripts que ejecutan).", "Instalar msitools.")
-ms_msi = re.compile(r"^(SQL|MSODBC|MSOLEDB|SQLNCLI|SSMS)", re.I)
+ms_msi = re.compile(r"^(SQL|MSODBC|MSOLEDB|SQLNCLI|SSMS|netfx|NDP|dotnet|vc_?red|vs_|windowsdesktop|aspnetcore|Microsoft)", re.I)
+svc = list({(x["Nombre"], x["Servicio"], x["Cuenta"]): x for x in svc}.values())
+cas = list({(x["MSI"], x["Accion"]): x for x in cas}.values())
 for s in [x for x in svc if not ms_msi.match(x["MSI"])]:
     ini = {"2": "automático", "3": "manual", "4": "deshabilitado"}.get(s["Inicio"], s["Inicio"])
     cta = s["Cuenta"] if s["Cuenta"] and "LocalSystem" not in s["Cuenta"] else "SYSTEM"
@@ -316,7 +397,7 @@ section("3. Binarios: firma digital y protecciones")
 print(c("90", "  (inventariando binarios, puede tardar...)"))
 PE_EXT = {".exe", ".dll", ".sys", ".ocx", ".cpl", ".scr", ".drv", ".ax", ".efi", ".com", ".mui", ".tlb", ".olb", ".acm", ".tsp",
           ".pyd", ".node", ".winmd", ".msstyles", ".rll", ".ds", ".vxd", ".ime", ".flt", ".sfx"}
-TERCEROS = re.compile(r"Serilog|Newtonsoft|Swashbuckle|ZZZ Projects|Stefan Prodan|Trolltech|Qt Company|Perforce|Sysinternals|Realtek|Intel|Dell|eMPIA|ASIX|SafeNet|Thales|Rainbow|Flexera|Macrovision|InstallShield|Sony|Belkin|Prolific|Hipp, Wyrick|SQLite|Mistachkin|Oracle|Java|Python|Adobe|Igor Pavlov|NVIDIA|AMD|Logitech|Silicon Lab|FTDI|Wibu|Progress Software|Magnitude|Wiesemann|Holberg", re.I)
+TERCEROS = re.compile(r"Serilog|Newtonsoft|Swashbuckle|ZZZ Projects|Stefan Prodan|Trolltech|Qt Company|Perforce|Sysinternals|Realtek|Intel|Dell|eMPIA|ASIX|SafeNet|Thales|Rainbow|Flexera|Macrovision|InstallShield|Sony|Belkin|Prolific|Hipp, Wyrick|SQLite|Mistachkin|Oracle|Java|Python|Adobe|Igor Pavlov|NVIDIA|AMD|Logitech|Silicon Lab|FTDI|Wibu|Progress Software|Magnitude|Wiesemann", re.I)
 INJ = {"VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread", "NtUnmapViewOfSection", "QueueUserAPC"}
 KEY = {"GetAsyncKeyState", "GetKeyboardState"}
 DL = {"URLDownloadToFileA", "URLDownloadToFileW", "InternetOpenUrlA", "InternetOpenUrlW"}
@@ -325,7 +406,7 @@ PACK = re.compile(r"^(UPX\d|\.aspack|\.adata|\.MPRESS\d|\.themida|\.vmp\d|\.enig
 
 def pe_info(p):
     d = dict(Version="", FileVersion="", ProductVersion="", Producto="", Company="", OriginalFilename="", Arch="", Compilado="",
-             ASLR="", DEP="", CFG="", DotNet=False, EsDll=False, Packer="", Firmado=False, Imports=set())
+             ASLR="", DEP="", CFG="", DotNet=False, EsDll=False, Packer="", Firmado=False, Imports=set(), Dlls=set())
     if HAVE_PEFILE:
         try:
             pe = pefile.PE(p, fast_load=True)
@@ -366,6 +447,7 @@ def pe_info(p):
         except Exception: pass
         try:
             for imp in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
+                if imp.dll: d["Dlls"].add(imp.dll.decode(errors="ignore").lower())
                 for s in imp.imports:
                     if s.name: d["Imports"].add(s.name.decode(errors="ignore"))
         except Exception: pass
@@ -401,7 +483,7 @@ for p, origen in allf:
     comp = info["Company"]
     clase = "Microsoft" if re.search(r"Microsoft|^\.NET|\.NET Foundation", f"{comp}|{info['Producto']}") else ("Tercero" if TERCEROS.search(comp or "") else "Fabricante")
     info.update(Origen=origen, Clase=clase, Nombre=os.path.basename(p), Ruta=p, Bytes=os.path.getsize(p), SHA256=sha256(p),
-                ExtNoPE="SI" if os.path.splitext(p)[1].lower() not in PE_EXT else "", Firma="NotSigned", Firmante="")
+                ExtNoPE="SI" if origen == "Entrega" and os.path.splitext(p)[1].lower() not in PE_EXT else "", Firma="NotSigned", Firmante="")
     pes.append(info)
 print()
 
@@ -425,12 +507,19 @@ if pes:
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex: list(ex.map(verify, pes))
 for pe in pes:
     if pe["Clase"] == "Fabricante" and re.search(r"Microsoft", pe["Firmante"] or ""): pe["Clase"] = "Microsoft"
-save_csv([{k: v for k, v in pe.items() if k != "Imports"} for pe in pes], "binarios.csv")
+for pe in pes: PE_BY_PATH[pe["Ruta"]] = pe
+for pe in pes: pe["Alcance"] = kind(pe["Ruta"])
+save_csv([{k: v for k, v in pe.items() if k not in ("Imports", "Dlls")} for pe in pes], "binarios.csv")
+# para las frases: un binario = un hash (los paquetes repiten ficheros); se prefiere la copia fuera de instaladores de Microsoft
+_u = {}
+for pe in sorted(pes, key=lambda x: (bool(MSREDIST.search(x["Ruta"])), x["Origen"] != "Entrega")):
+    _u.setdefault((pe["SHA256"], pe["Nombre"].lower()), pe)
+n_total = len(pes); pes = list(_u.values())
 
 fab = [p for p in pes if p["Clase"] == "Fabricante"]
 vend = Counter(p["Company"] for p in fab if p["Company"]).most_common(1)
 vendor = vend[0][0] if vend else "el fabricante"
-F("INFO", f"{len(pes)} binarios Windows: {len(fab)} propios del fabricante (principal: {vendor}), {sum(1 for p in pes if p['Clase']=='Tercero')} de terceros y {sum(1 for p in pes if p['Clase']=='Microsoft')} de Microsoft.", None, "Detalle en raw/binarios.csv")
+F("INFO", f"{len(pes)} binarios Windows distintos ({n_total} contando copias): {len(fab)} propios del fabricante (principal: {vendor}), {sum(1 for p in pes if p['Clase']=='Tercero')} de terceros y {sum(1 for p in pes if p['Clase']=='Microsoft')} de Microsoft.", None, "Detalle en raw/binarios.csv")
 if not HAVE_PEFILE: F("PRECAUCION", "Falta python-pefile: no se leen versiones ni fabricante de los binarios, y muchas reglas de obsolescencia no funcionarán.", "sudo pacman -S python-pefile (o pip install pefile) y repetir.")
 rotos = [p for p in pes if p["Firma"] == "HashMismatch"]
 if rotos: F("MALO", f"{len(rotos)} binarios tienen la firma ROTA: se han modificado después de firmarse.", "No instalar hasta que el proveedor lo explique; comparar con su hash oficial.", short([rel(p["Ruta"]) for p in rotos]))
@@ -440,7 +529,7 @@ fno = [p for p in fab if p["Firma"] == "NotSigned"]; fsi = [p for p in fab if p[
 if fno:
     exes = [p for p in fno if not p["EsDll"] and p["Nombre"].lower().endswith(".exe")]
     F("PRECAUCION", f"{len(fno)} binarios propios del fabricante NO están firmados ({len(exes)} ejecutables). Sin firma no hay forma de saber si alguien los ha modificado.",
-      "Pedir al proveedor binarios firmados o, como mínimo, el hash oficial de cada versión.", short([p["Nombre"] for p in exes + fno], 8))
+      "Pedir al proveedor binarios firmados o, como mínimo, el hash oficial de cada versión.", short([p["Nombre"] for p in exes + fno], 8), [p["Ruta"] for p in fno])
 if fsi: F("BIEN", f"{len(fsi)} binarios del fabricante tienen firma válida ({short([p['Firmante'] for p in fsi], 3)}).")
 msok = [p for p in pes if p["Clase"] == "Microsoft" and p["Firma"] == "Valid"]
 if msok: F("BIEN", f"{len(msok)} componentes de Microsoft con firma válida.")
@@ -449,12 +538,12 @@ if ren: F("PRECAUCION", f"{len(ren)} ficheros son ejecutables de Windows aunque 
 fexe = [p for p in fab if re.search(r"\.(exe|dll)$", p["Nombre"], re.I) and p["Arch"]]
 sinp = [p for p in fexe if p["ASLR"] is False or p["DEP"] is False]
 if fexe:
-    if sinp: F("PRECAUCION", f"{len(sinp)} de {len(fexe)} binarios del fabricante no tienen ASLR o DEP (protecciones básicas que dificultan explotar fallos de memoria). Es una nota de hardening, no una vulnerabilidad.", "Pedir al proveedor que compile con /DYNAMICBASE y /NXCOMPAT.", short([p["Nombre"] for p in sinp], 6))
+    if sinp: F("PRECAUCION", f"{len(sinp)} de {len(fexe)} binarios del fabricante no tienen ASLR o DEP (protecciones básicas que dificultan explotar fallos de memoria). Es una nota de hardening, no una vulnerabilidad.", "Pedir al proveedor que compile con /DYNAMICBASE y /NXCOMPAT.", short([p["Nombre"] for p in sinp], 6), [p["Ruta"] for p in sinp])
     else: F("BIEN", "Todos los binarios del fabricante tienen ASLR y DEP activados.")
 pk = [p for p in pes if p["Packer"]]
-if pk: F("PRECAUCION", f"{len(pk)} binarios están empaquetados/ofuscados ({short([p['Packer'] for p in pk], 3)}): esconden su código y los antivirus los miran peor.", "Normal en protectores de licencias; detonarlos en un sandbox antes de validar.", short([rel(p["Ruta"]) for p in pk]))
+if pk: F("PRECAUCION", f"{len(pk)} binarios están empaquetados/ofuscados ({short([p['Packer'] for p in pk], 3)}): esconden su código y los antivirus los miran peor.", "Normal en protectores de licencias; detonarlos en un sandbox antes de validar.", short([rel(p["Ruta"]) for p in pk]), [p["Ruta"] for p in pk])
 viejos = [p for p in fexe if p["Compilado"] and p["Compilado"] < (HOY.replace(year=HOY.year - 10)).strftime("%Y-%m-%d")]
-if viejos: F("PRECAUCION", f"{len(viejos)} binarios del fabricante se compilaron hace más de 10 años: probablemente no reciben mantenimiento de seguridad.", "Preguntar al proveedor si esos módulos siguen soportados.", short([f"{p['Nombre']} ({p['Compilado']})" for p in sorted(viejos, key=lambda x: x['Compilado'])], 6))
+if viejos: F("PRECAUCION", f"{len(viejos)} binarios del fabricante se compilaron hace más de 10 años: probablemente no reciben mantenimiento de seguridad.", "Preguntar al proveedor si esos módulos siguen soportados.", short([f"{p['Nombre']} ({p['Compilado']})" for p in sorted(viejos, key=lambda x: x['Compilado'])], 6), [p["Ruta"] for p in viejos])
 api_hits = {}
 for p in fab:
     for k, s in (("inyección de código en otros procesos", INJ), ("captura de teclado", KEY), ("descarga de ficheros de internet", DL), ("detección de depuradores", DBG)):
@@ -474,21 +563,39 @@ if not drv: F("BIEN", "El software no incluye drivers de kernel.")
 else:
     hits = [d for d in drv if d["Lol"].startswith("EN LOL")]; nom = [d for d in drv if d["Lol"].startswith("NOMBRE")]
     if not lol["ok"]: F("PRECAUCION", "No se ha podido cargar la base de loldrivers: los drivers no se han comprobado.", "Copiar loldrivers.json a ~/.snitch/ y repetir.")
-    elif hits: F("MALO", f"{len(hits)} drivers son drivers VULNERABLES conocidos (loldrivers/BYOVD): sirven a un atacante para desactivar el EDR desde el kernel.", "No validar con estos drivers; pedir versión corregida y bloquear sus hashes en el EDR.", short([rel(d["Ruta"]) for d in hits]))
+    for d in hits:
+        lid, cv = lol["info"].get(d["SHA256"].lower(), ("", []))
+        lst = [(x_, "HIGH") for x_ in cv] or DRV_CVE.get(d["Nombre"].lower(), [])
+        url = f"https://www.loldrivers.io/drivers/{lid}/" if lid else None
+        if lst:
+            for cid_, sv in lst: add_cve(cid_, sv, f"Driver {d['Nombre']} ({d['Company']})", d["Version"], "no instalar / versión corregida del fabricante", rel(d["Ruta"]), "loldrivers", None, "Driver vulnerable conocido (BYOVD)")
+        else: add_cve("BYOVD (sin CVE)", "HIGH", f"Driver {d['Nombre']} ({d['Company']})", d["Version"], "", rel(d["Ruta"]), "loldrivers", url, "Listado en loldrivers sin CVE asignada")
+    if not lol["ok"]: pass
+    elif hits: F("MALO", f"{len(hits)} drivers son drivers VULNERABLES conocidos (loldrivers/BYOVD): sirven a un atacante para desactivar el EDR desde el kernel.", "No instalar el paquete que trae estos drivers; si hace falta, pedir versión corregida y bloquear sus hashes en el EDR.", short([chain(d["Ruta"])[0] for d in hits]), [d["Ruta"] for d in hits])
     else: F("BIEN", f"Ninguno de los {len(drv)} drivers está en loldrivers (BD del {lol['fecha']:%Y-%m-%d}).")
     if nom: F("PRECAUCION", f"{len(nom)} drivers se llaman igual que drivers vulnerables conocidos (hash distinto).", "Comprobar la versión exacta en loldrivers.io.", short([d["Nombre"] for d in nom]))
     dno = [d for d in drv if d["Firma"] in ("NotSigned", "HashMismatch")]
-    if dno: F("PRECAUCION", f"{len(dno)} drivers no tienen firma: Windows de 64 bits no debería cargarlos (o son de 32 bits/heredados).", "Instalar solo los drivers del hardware que se vaya a usar; descartar el resto.", short([d["Nombre"] for d in dno], 6))
+    if dno: F("PRECAUCION", f"{len(dno)} drivers no tienen firma: Windows de 64 bits no debería cargarlos (o son de 32 bits/heredados).", "Instalar solo los drivers del hardware que se vaya a usar; descartar el resto.", short([d["Nombre"] for d in dno], 6), [d["Ruta"] for d in dno])
     dold = [d for d in drv if d["Compilado"] and d["Compilado"] < HOY.replace(year=HOY.year - 10).strftime("%Y-%m-%d")]
-    if dold: F("PRECAUCION", f"{len(dold)} drivers tienen más de 10 años.", "Descartarlos si el hardware no se usa; los drivers antiguos son la vía típica de BYOVD.", short([f"{d['Nombre']} ({d['Compilado']})" for d in dold], 6))
+    if dold: F("PRECAUCION", f"{len(dold)} drivers tienen más de 10 años.", "Descartarlos si el hardware no se usa; los drivers antiguos son la vía típica de BYOVD.", short([f"{d['Nombre']} ({d['Compilado']})" for d in dold], 6), [d["Ruta"] for d in dold])
 
 # ---------------------------------------------------------------- 5. componentes
 section("5. Componentes y obsolescencia")
-def eol(nombre, fecha, fich, extra=""):
-    dt = datetime.datetime.strptime(fecha, "%Y-%m-%d"); ev = short([rel(x["Ruta"]) for x in fich], 3)
-    if dt < HOY: F("MALO", f"{nombre} está fuera de soporte desde {dt:%d/%m/%Y}: ya no recibe parches de seguridad.{extra}", "Pedir al proveedor una versión sobre un componente soportado; mientras, aislar el equipo y restringir su exposición de red.", ev)
-    elif dt < HOY + datetime.timedelta(days=365): F("PRECAUCION", f"{nombre} deja de tener soporte el {dt:%d/%m/%Y}.{extra}", "Pedir al proveedor su plan de actualización.", ev)
+def eol(nombre, fecha, fich, extra="", sev="MALO"):
+    dt = datetime.datetime.strptime(fecha, "%Y-%m-%d"); ev = short([chain(x["Ruta"])[0] for x in fich], 3)
+    files = [x["Ruta"] for x in fich]
+    if alcance(files) == SOPORTE:
+        if dt < HOY:
+            dirs = short(sorted({chain(f)[0].split("/")[0] + "/" + "/".join(chain(f)[0].split("/")[1:-1])[:60] for f in files}), 2)
+            F("PRECAUCION", f"{nombre} está fuera de soporte desde {dt:%d/%m/%Y}, pero solo aparece en herramientas de soporte o extras de la entrega.{extra}",
+              f"No desplegar esa carpeta/paquete ({dirs}): no hace falta para que funcione el software.", ev, files)
+        return
+    if dt < HOY: F(sev, f"{nombre} está fuera de soporte desde {dt:%d/%m/%Y}: ya no recibe parches de seguridad.{extra}", "Pedir al proveedor una versión sobre un componente soportado; mientras, aislar el equipo y restringir su exposición de red.", ev, files)
+    elif dt < HOY + datetime.timedelta(days=365): F("PRECAUCION", f"{nombre} deja de tener soporte el {dt:%d/%m/%Y}.{extra}", "Pedir al proveedor su plan de actualización.", ev, files)
 def by_name(rx): return [p for p in pes if re.search(rx, p["Nombre"], re.I)]
+VENDOR_DLLS = set()
+for p in pes:
+    if p["Clase"] == "Fabricante" and not is_optional(p["Ruta"]): VENDOR_DLLS |= p.get("Dlls") or set()
 clr = [p for p in by_name(r"^(coreclr\.dll|System\.Private\.CoreLib\.dll)$") if not re.search(r"/(Microsoft SQL Server|dotnet)/", p["Ruta"])]
 NETMAP = {"4.700": (".NET Core 3.x", "2022-12-13"), "5.0": (".NET 5", "2022-05-10"), "6.0": (".NET 6", "2024-11-12"), "7.0": (".NET 7", "2024-05-14"),
           "8.0": (".NET 8", "2026-11-10"), "9.0": (".NET 9", "2026-11-10"), "10.0": (".NET 10", "2028-11-14")}
@@ -517,17 +624,23 @@ RULES = [("OpenSSL 1.0.x", r"^(libeay32|ssleay32|libcrypto-1_0|libssl-1_0).*\.dl
          ("Qt 4", r"^Qt(Core|Gui|Network)4\.dll$", "", "2015-12-31"), ("Python 2", r"^python2\d\.dll$", "", "2020-01-01"),
          ("Python 3.7", r"^python37\.dll$", "", "2023-06-27"), ("Python 3.8", r"^python38\.dll$", "", "2024-10-07"),
          ("Python 3.9", r"^python39\.dll$", "", "2025-10-31"), ("Python 3.10", r"^python310\.dll$", "", "2026-10-31"),
-         ("Adobe Flash", r"^(flash.*\.ocx|swflash\.ocx|NPSWF.*\.dll)$", "", "2020-12-31"),
+         ("Adobe Flash", r"^(flash\d*.*\.ocx|swflash\.ocx|NPSWF.*\.dll)$", "ADOBE", "2020-12-31"),
          ("Visual C++ 2005", r"^msvc[pr]80\.dll$", "", "2016-04-12"), ("Visual C++ 2008", r"^msvc[pr]90\.dll$", "", "2018-04-10"),
          ("Visual C++ 2010", r"^msvc[pr]100\.dll$", "", "2020-07-14"), ("Visual C++ 2012", r"^msvc[pr]110\.dll$", "", "2023-01-10"),
          ("Visual C++ 2013", r"^msvc[pr]120\.dll$", "", "2024-04-09"), ("WinPcap", r"^(wpcap|packet)\.dll$", r"^4\.", "2018-03-08")]
 OPT = re.compile(r"/(Polybase|DTS|Extensibility|SSMS|Management Studio)/", re.I)
 for nom, rx, vr, fecha in RULES:
-    hit = [p for p in by_name(rx) if not vr or re.match(vr, p["Version"] or p["FileVersion"] or "")]
+    if vr == "ADOBE": hit = [p for p in by_name(rx) if re.search(r"(?i)adobe|macromedia|shockwave", f"{p['Company']}|{p['Producto']}")]
+    else: hit = [p for p in by_name(rx) if not vr or re.match(vr, p["Version"] or p["FileVersion"] or "")]
     if not hit: continue
-    inst = [p for p in hit if not OPT.search(p["Ruta"])]
-    if inst: eol(f"{nom} ({len(hit)} ficheros)", fecha, inst)
-    else: F("INFO", f"{nom} aparece solo en componentes opcionales de SQL Server (PolyBase/DTS/SSMS) que normalmente no se instalan.", "Confirmar en el Footprint que no quedan instalados.", short([rel(p["Ruta"]) for p in hit], 2))
+    inst = [p for p in hit if not OPT.search(chain(p["Ruta"])[0]) and not MSREDIST.search(chain(p["Ruta"])[0])]
+    if inst and nom.startswith("Visual C++"):
+        usados = [p for p in inst if p["Nombre"].lower() in VENDOR_DLLS]
+        if usados: eol(f"{nom} ({len(usados)} ficheros), cargado por binarios del fabricante", fecha, usados, sev="MALO")
+        resto = [p for p in inst if p not in usados]
+        if resto: eol(f"{nom} ({len(resto)} ficheros, sin binario del fabricante que lo cargue)", fecha, resto, sev="PRECAUCION")
+    elif inst: eol(f"{nom} ({len(inst)} ficheros)", fecha, inst)
+    else: F("INFO", f"{nom} aparece solo dentro de instaladores de Microsoft (SQL Server, .NET, redistribuibles) o en componentes opcionales que normalmente no se instalan.", "Confirmar en el Footprint que no quedan instalados.", short([rel(p["Ruta"]) for p in hit], 2))
 def vtuple(v):
     try: return tuple(int(x) for x in v.split(".")[:4])
     except Exception: return None
@@ -536,18 +649,25 @@ if zl: F("INFO", f"zlib {short([p['Version'] for p in zl], 2)} tiene CVEs conoci
 jars = [p for p, _ in allf if os.path.basename(p).lower().startswith("log4j")]
 l4s = [p for p in jars if re.match(r"^log4j-core-2\.((\d|1[0-6])(\.\d+)*|17\.0)\.jar$", os.path.basename(p))]
 l41 = [p for p in jars if os.path.basename(p).startswith("log4j-1.")]
+for p in l4s:
+    for cid_, sv in (("CVE-2021-44228", "CRITICAL"), ("CVE-2021-45046", "CRITICAL"), ("CVE-2021-45105", "MEDIUM"), ("CVE-2021-44832", "MEDIUM")):
+        add_cve(cid_, sv, "Apache log4j-core", re.sub(r"^log4j-core-|\.jar$", "", os.path.basename(p)), "2.17.1", rel(p), "regla SNITCH")
+for p in l41:
+    opt = bool(re.search(r"/(DTS|Polybase)/", p, re.I))
+    for cid_, sv in (("CVE-2019-17571", "CRITICAL"), ("CVE-2022-23305", "CRITICAL"), ("CVE-2022-23302", "HIGH"), ("CVE-2022-23307", "HIGH"), ("CVE-2021-4104", "HIGH")):
+        add_cve(cid_, sv, "Apache log4j 1.x (sin soporte)", re.sub(r"^log4j-|\.jar$", "", os.path.basename(p)), "migrar a log4j 2.17.1+ / reload4j", rel(p), "regla SNITCH", None, "Solo en componente opcional de SQL Server" if opt else "")
 if l4s: F("MALO", "Incluye log4j-core vulnerable a Log4Shell (CVE-2021-44228 y siguientes).", "Exigir log4j 2.17.1 o superior.", short([rel(p) for p in l4s]))
 if l41:
     if all(re.search(r"/(DTS|Polybase)/", p, re.I) for p in l41): F("INFO", "log4j 1.x (sin soporte desde 2015) aparece solo en componentes opcionales de SQL Server (DTS/PolyBase).", "Confirmar en el Footprint que no se instalan.", short([os.path.basename(p) for p in l41], 2))
     else: F("PRECAUCION", "Incluye log4j 1.x, sin soporte desde 2015 y con CVEs sin parche (CVE-2019-17571, CVE-2021-4104, CVE-2022-23305...).", "Pedir al proveedor migrar a log4j 2.17.1+ o reload4j.", short([rel(p) for p in l41]))
 legacy = [p for p in tgt if re.search(r"(?i)(windowsxp|xp_|mdac_typ|dotnetfx\.exe|NetFx20|dxsetup\.exe|wmp11|PRO2K3XP)", os.path.basename(p))]
-if legacy: F("PRECAUCION", "La entrega incluye instaladores de la era Windows XP (.NET 2.0, MDAC, DirectX 9, WMP 11, drivers XP...).", "No instalarlos: en Windows 10/11 sobran y algunos rebajan la seguridad del equipo. Instalar solo lo necesario.", short([rel(p) for p in legacy], 5))
+if legacy: F("PRECAUCION", "La entrega incluye instaladores de la era Windows XP (.NET 2.0, MDAC, DirectX 9, WMP 11, drivers XP...).", "No instalarlos: en Windows 10/11 sobran y algunos rebajan la seguridad del equipo. Instalar solo lo necesario.", short([rel(p) for p in legacy], 5), legacy)
 sysi = [p for p in pes if re.search(r"Sysinternals", f"{p['Company']}|{p['Producto']}", re.I)]
-if sysi: F("PRECAUCION", f"La entrega incluye herramientas Sysinternals ({short([p['Nombre'] for p in sysi], 4)}). Son legítimas pero de doble uso.", "No dejarlas instaladas en el equipo final.")
+if sysi: F("PRECAUCION", f"La entrega incluye herramientas Sysinternals ({short([p['Nombre'] for p in sysi], 4)}). Son legítimas pero de doble uso.", "No desplegar esa carpeta en el equipo final.", None, [p["Ruta"] for p in sysi])
 rem = [p for p in pes if re.search(r"(?i)TeamViewer|AnyDesk|UltraVNC|TightVNC|RealVNC|winvnc|ScreenConnect|Radmin|LogMeIn|Ammyy|RustDesk|Splashtop|DameWare", f"{p['Nombre']}|{p['Producto']}|{p['Company']}")]
-if rem: F("MALO", f"Incluye software de ACCESO REMOTO ({short([p['Producto'] for p in rem], 3)}).", "Confirmar con el proveedor si es su vía de soporte; si se acepta, por VPN corporativa y con aprobación por sesión. Si no, no instalarlo.", short([rel(p["Ruta"]) for p in rem], 3))
-for s in by_name(r"^(lservnt\.exe|hasplms\.exe|aksmon.*|CodeMeter\.exe)$"):
-    F("PRECAUCION", f"Incluye un gestor de licencias que escucha por red ({s['Nombre']} {s['Version']} - {s['Producto']}).", "Limitar su puerto en el firewall (Sentinel RMS: UDP/TCP 5093; HASP: 1947) a los equipos que comparten licencia.", rel(s["Ruta"]))
+if rem: F("MALO", f"Incluye software de ACCESO REMOTO ({short([p['Producto'] for p in rem], 3)}).", "Confirmar con el proveedor si es su vía de soporte; si se acepta, por VPN corporativa y con aprobación por sesión. Si no, no instalarlo.", short([rel(p["Ruta"]) for p in rem], 3), [p["Ruta"] for p in rem])
+for s in {x["SHA256"]: x for x in by_name(r"^(lservnt\.exe|hasplms\.exe|aksmon.*|CodeMeter\.exe)$")}.values():
+    F("PRECAUCION", f"Incluye un gestor de licencias que escucha por red ({s['Nombre']} {s['Version']} - {s['Producto']}).", "Limitar su puerto en el firewall (Sentinel RMS: UDP/TCP 5093; HASP: 1947) a los equipos que comparten licencia.", chain(s["Ruta"])[0], [s["Ruta"]])
 sw = by_name(r"^Swashbuckle\.AspNetCore\.SwaggerUI\.dll$")
 if sw: F("PRECAUCION", "Algún servicio web del fabricante incluye Swagger UI (documentación interactiva de la API).", "Comprobar tras instalar que /swagger no es accesible en producción.", short([os.path.basename(os.path.dirname(p["Ruta"])) for p in sw], 3))
 kw = by_name(r"^Microsoft\.AspNetCore\.Server\.Kestrel\.Core\.dll$")
@@ -566,12 +686,13 @@ if T["trivy"] and not A.no_trivy:
             except Exception: continue
             for res in j.get("Results") or []:
                 for v in res.get("Vulnerabilities") or []:
-                    tv.append(dict(Target=res.get("Target"), Pkg=v.get("PkgName"), Ver=v.get("InstalledVersion"), Fix=v.get("FixedVersion") or "", Sev=v.get("Severity"), CVE=v.get("VulnerabilityID")))
+                    tv.append(dict(Abs=os.path.join(root, res.get("Target") or ""), Target=res.get("Target"), Pkg=v.get("PkgName"), Ver=v.get("InstalledVersion"), Fix=v.get("FixedVersion") or "", Sev=v.get("Severity"), CVE=v.get("VulnerabilityID"), URL=v.get("PrimaryURL") or "", Titulo=(v.get("Title") or "")[:140]))
                 for s in res.get("Secrets") or []:
                     tsec.append(dict(Target=res.get("Target"), Regla=s.get("RuleID"), Sev=s.get("Severity"), Titulo=s.get("Title")))
     tv = list({(v["Target"], v["Pkg"], v["Ver"], v["CVE"]): v for v in tv}.values())
     tsec = list({(x["Target"], x["Regla"]): x for x in tsec}.values())
     save_csv(tv, "trivy_vulns.csv"); save_csv(tsec, "trivy_secretos.csv")
+    for v in tv: add_cve(v["CVE"], v["Sev"], v["Pkg"], v["Ver"], v["Fix"], v["Target"], "Trivy", v["URL"] or None, v["Titulo"])
     if not any(f.startswith("trivy_") and f.endswith(".json") for f in os.listdir(RAW)):
         F("PRECAUCION", "Trivy no ha generado resultados (¿sin base de datos de vulnerabilidades o sin internet?).", "Ejecutar 'trivy fs --download-db-only' con internet una vez y repetir con --trivy-offline.")
     elif not tv: F("BIEN", "Trivy no encuentra CVEs en las librerías que reconoce (.NET deps.json, Java, npm, Python).")
@@ -583,9 +704,9 @@ if T["trivy"] and not A.no_trivy:
             cc = sum(1 for v in g if v["Sev"] == "CRITICAL"); hh = sum(1 for v in g if v["Sev"] == "HIGH")
             if cc + hh == 0: continue
             fix = next((v["Fix"] for v in g if v["Fix"]), "")
-            F("MALO" if cc else "PRECAUCION", f"La librería {pkg} {ver} tiene {len(g)} vulnerabilidades conocidas ({cc} críticas, {hh} altas).",
+            F("MALO" if cc else "PRECAUCION", f"La librería {pkg} {ver} tiene {len(g)} vulnerabilidad{'es' if len(g) != 1 else ''} conocida{'s' if len(g) != 1 else ''} ({cc} crítica{'s' if cc != 1 else ''}, {hh} alta{'s' if hh != 1 else ''}).",
               f"Pedir al proveedor actualizarla (corregido en {fix})." if fix else "Pedir al proveedor sustituirla o justificar que no es explotable.",
-              f"{rel(g[0]['Target'])} | {short([v['CVE'] for v in g], 4)}")
+              f"{rel(g[0]['Target'])} | {short([v['CVE'] for v in g], 4)}", [v["Abs"] for v in g])
     for s in tsec: F("MALO" if s["Sev"] in ("CRITICAL", "HIGH") else "PRECAUCION", f"Trivy detecta un secreto: {s['Titulo']}.", "Revisar el fichero y, si es real, pedir al proveedor que lo retire y rote la clave.", rel(s["Target"]))
 elif not A.no_trivy: F("INFO", "Trivy no está disponible: no se han buscado CVEs en librerías .NET/Java/npm/Python.", "Instalar trivy (pacman -S trivy) para cubrirlo.")
 
@@ -635,25 +756,25 @@ if cred:
         m = re.search(r"(?i)(?:PASSWORD\s*=\s*N?'([^']+)'|-P\s*(\S+)|SAPWD=\"?([^\"\s]+))", h["Texto"])
         if m:
             v = next(x for x in m.groups() if x) if any(m.groups()) else None
-            if v and v not in pw: pw.append(v)
+            if v and v not in pw and not re.match(r"^(%[^%]*%?|\$\w+|\[.*\]|%\d)$", v): pw.append(v)
     fr = f"Hay {len(cred)} líneas con contraseñas o claves EN CLARO en los scripts/configuración del instalador"
     if pw: fr += f" (valores: {short(pw, 4)})"
     if 0 < len(pw) < len(cred): fr += ". Varias cuentas comparten la misma contraseña"
     F("MALO", fr + ". Si son valores de fábrica, serán iguales en todas las instalaciones del proveedor.",
       "Cambiar todas esas contraseñas tras instalar (con el procedimiento del proveedor para no romper la aplicación) y comprobarlo con snitch.ps1 -Mode Footprint -SqlCreds.",
-      short([f"{os.path.basename(h['Fichero'])}:{h['Linea']} {h['Texto']}" for h in cred], 6))
+      short([f"{os.path.basename(h['Fichero'])}:{h['Linea']} {h['Texto']}" for h in cred], 6), [h["Fichero"] for h in cred])
 sq = [h for h in hf if h["Tipo"] == "SQL"]
 if any(re.search(r'(?i)SECURITYMODE\s*=\s*"?SQL', h["Texto"]) for h in sq): F("PRECAUCION", "El instalador configura SQL Server con autenticación mixta (usuarios SQL además de Windows).", "Si es imprescindible, contraseñas fuertes y únicas; idealmente usar autenticación de Windows.")
 if any(re.search(r"(?i)TCPENABLED\s*=\s*1", h["Texto"]) for h in sq): F("PRECAUCION", "El instalador abre SQL Server a la red (TCP habilitado).", "Restringir el puerto 1433 en el firewall a los equipos de la aplicación.")
 cp = [h for h in sq if re.search(r"(?i)CHECK_POLICY\s*=\s*OFF", h["Texto"])]
-if cp: F("MALO", "El instalador DESACTIVA la política de contraseñas de SQL Server (CHECK_POLICY = OFF): permite claves triviales y sin bloqueo por intentos.", "Reactivar CHECK_POLICY tras cambiar las contraseñas.", short([os.path.basename(h["Fichero"]) for h in cp]))
+if cp: F("MALO", "El instalador DESACTIVA la política de contraseñas de SQL Server (CHECK_POLICY = OFF): permite claves triviales y sin bloqueo por intentos.", "Reactivar CHECK_POLICY tras cambiar las contraseñas.", short([os.path.basename(h["Fichero"]) for h in cp]), [h["Fichero"] for h in cp])
 if any(re.search(r"(?i)xp_cmdshell", h["Texto"]) for h in sq): F("MALO", "Los scripts SQL usan/activan xp_cmdshell (ejecutar comandos del sistema desde SQL).", "Confirmar con el proveedor; si no es imprescindible, mantenerlo desactivado.")
 def grp_f(tipo): return [h for h in hf if h["Tipo"] == tipo]
-if grp_f("Permisos"): F("PRECAUCION", f"{len(grp_f('Permisos'))} comandos cambian permisos de carpetas dando acceso a Everyone/Users.", "Revisar que no den ESCRITURA a usuarios sobre carpetas con ejecutables.", short([f"{os.path.basename(h['Fichero'])}: {h['Texto']}" for h in grp_f('Permisos')], 2))
-if grp_f("SeguridadSO"): F("MALO", "Los scripts tocan protecciones del sistema (UAC, Defender, firma de drivers...).", "No ejecutar esos pasos; pedir al proveedor alternativa que no rebaje la seguridad.", short([f"{os.path.basename(h['Fichero'])}: {h['Texto']}" for h in grp_f('SeguridadSO')], 3))
-if grp_f("Firewall"): F("PRECAUCION", "Los scripts modifican el firewall de Windows.", "Revisar qué puertos abren y a quién.", short([h["Texto"] for h in grp_f("Firewall")], 3))
-if grp_f("Cuentas"): F("MALO", "Los scripts añaden cuentas al grupo de Administradores.", "No permitirlo sin justificación del proveedor.", short([h["Texto"] for h in grp_f("Cuentas")], 3))
-if grp_f("Descarga"): F("PRECAUCION", "Los scripts descargan cosas de internet durante la instalación.", "Comprobar origen y que se haga por HTTPS; en un equipo sin internet fallará.", short([h["Texto"] for h in grp_f("Descarga")], 3))
+if grp_f("Permisos"): F("PRECAUCION", f"{len(grp_f('Permisos'))} comandos cambian permisos de carpetas dando acceso a Everyone/Users.", "Revisar que no den ESCRITURA a usuarios sobre carpetas con ejecutables.", short([f"{os.path.basename(h['Fichero'])}: {h['Texto']}" for h in grp_f('Permisos')], 2), [h['Fichero'] for h in grp_f('Permisos')])
+if grp_f("SeguridadSO"): F("MALO", "Los scripts tocan protecciones del sistema (UAC, Defender, firma de drivers...).", "No ejecutar esos pasos; pedir al proveedor alternativa que no rebaje la seguridad.", short([f"{os.path.basename(h['Fichero'])}: {h['Texto']}" for h in grp_f('SeguridadSO')], 3), [h['Fichero'] for h in grp_f('SeguridadSO')])
+if grp_f("Firewall"): F("PRECAUCION", "Los scripts modifican el firewall de Windows.", "Revisar qué puertos abren y a quién.", short([h["Texto"] for h in grp_f("Firewall")], 3), [h["Fichero"] for h in grp_f("Firewall")])
+if grp_f("Cuentas"): F("MALO", "Los scripts añaden cuentas al grupo de Administradores.", "No permitirlo sin justificación del proveedor.", short([h["Texto"] for h in grp_f("Cuentas")], 3), [h["Fichero"] for h in grp_f("Cuentas")])
+if grp_f("Descarga"): F("PRECAUCION", "Los scripts descargan cosas de internet durante la instalación.", "Comprobar origen y que se haga por HTTPS; en un equipo sin internet fallará.", short([h["Texto"] for h in grp_f("Descarga")], 3), [h["Fichero"] for h in grp_f("Descarga")])
 if grp_f("Persistencia"): F("INFO", "Los scripts crean servicios, tareas o arranques automáticos.", None, short([f"{os.path.basename(h['Fichero'])}: {h['Texto']}" for h in grp_f('Persistencia')], 3))
 if not (cred or sq or grp_f("Permisos") or grp_f("SeguridadSO") or grp_f("Cuentas")): F("BIEN", "No se han encontrado contraseñas en claro ni cambios peligrosos de configuración en los scripts.")
 cfg = [p for p, _ in allf if os.path.basename(p).lower().startswith("appsettings") and p.lower().endswith(".json")]
@@ -668,8 +789,8 @@ for p, _ in allf:
     certs.append(dict(Fichero=os.path.basename(p), Priv=pv, Ruta=p))
 save_csv(certs, "certificados.csv")
 ck = [x for x in certs if x["Priv"] == "CLAVE"]; cc = [x for x in certs if x["Priv"] == "CONTENEDOR"]
-if ck: F("MALO", f"La entrega incluye {len(ck)} CLAVES PRIVADAS en claro: serán las mismas en todas las instalaciones del proveedor.", "Pedir al proveedor que el certificado se genere en cada instalación.", short([rel(x["Ruta"]) for x in ck]))
-if cc: F("PRECAUCION", f"La entrega incluye {len(cc)} almacenes de certificados (.pfx/.p12/.jks) que pueden llevar clave privada.", "Comprobar si contienen clave privada (openssl pkcs12 -info -in X -nokeys) y si es común a todos los clientes.", short([rel(x["Ruta"]) for x in cc]))
+if ck: F("MALO", f"La entrega incluye {len(ck)} CLAVES PRIVADAS en claro: serán las mismas en todas las instalaciones del proveedor.", "Pedir al proveedor que el certificado se genere en cada instalación.", short([chain(x["Ruta"])[0] for x in ck]), [x["Ruta"] for x in ck])
+if cc: F("PRECAUCION", f"La entrega incluye {len(cc)} almacenes de certificados (.pfx/.p12/.jks) que pueden llevar clave privada.", "Comprobar si contienen clave privada (openssl pkcs12 -info -in X -nokeys) y si es común a todos los clientes.", short([chain(x["Ruta"])[0] for x in cc]), [x["Ruta"] for x in cc])
 ri = [p for p in pes if re.search(r"(?i)root.*cert|cert.*root|InstallCert", p["Nombre"])]
 if ri: F("PRECAUCION", f"El software trae una utilidad para instalar un certificado raíz en el equipo ({short([p['Nombre'] for p in ri], 2)}).", "En el Footprint, ver qué CA se añade y preguntar al proveedor si es única por instalación.")
 
@@ -691,7 +812,9 @@ if not A.no_strings:
                 if not NOISE.search(v): urls.setdefault(v, set()).add(p["Nombre"])
             for m in RIP.findall(blob): ips.setdefault(m.decode(), set()).add(p["Nombre"])
     def ip_pub(ip):
+        if any(len(x) > 1 and x.startswith("0") for x in ip.split(".")): return False
         o = [int(x) for x in ip.split(".")]
+        if o[1] == 0 and o[2] == 0: return False
         if o[0] < 11 or o[0] == 127 or o[0] >= 224: return False
         if (o[0] == 172 and 16 <= o[1] <= 31) or (o[0] == 192 and o[1] == 168) or (o[0] == 169 and o[1] == 254) or (o[0] == 100 and 64 <= o[1] <= 127): return False
         if o[:3] in ([192, 0, 2], [198, 51, 100], [203, 0, 113]) or (o[2] == 0 and o[3] == 0): return False
@@ -727,7 +850,18 @@ if T["clamscan"] and not A.no_clam:
     scanned = sum(int(m.group(1)) for l in out for m in [re.match(r"^Scanned files:\s*(\d+)", l)] if m)
     if any(re.search(r"No supported database files found|cli_loaddb|Can't open file or directory.*\.c[lv]d", l) for l in out):
         F("PRECAUCION", "ClamAV no tiene base de firmas: el escaneo no se ha hecho.", "Ejecutar 'sudo freshclam' (o copiar main/daily/bytecode.cvd a /var/lib/clamav) y repetir.")
-    elif found: F("MALO", f"ClamAV detecta {len(found)} ficheros como malware: {short([l.rsplit(': ', 1)[-1][:-6] for l in found], 3)}.", "No instalar. Detonar esos ficheros en un sandbox y confirmar con el proveedor (puede ser un falso positivo de empaquetador).", short([rel(l.rsplit(': ', 1)[0]) for l in found], 4))
+    elif found:
+        GEN = re.compile(r"(?i)\.(Agent|Heur\w*|Generic|Gen|Packed|PUA|Malware)[.-]|Heuristics?\.|\.Agent-")
+        dudosos, reales = [], []
+        for l in dict.fromkeys(found):
+            path, sig = l.rsplit(": ", 1)[0], l.rsplit(": ", 1)[-1][:-6]
+            pe = PE_BY_PATH.get(path) or {}
+            ms = pe.get("Clase") == "Microsoft" or re.search(r"(?i)microsoft", pe.get("Company", "") or "")
+            (dudosos if GEN.search(sig) and (ms or pe.get("Firma") == "Valid") else reales).append((path, sig, pe))
+        if reales: F("MALO", f"ClamAV detecta {len(reales)} ficheros como malware: {short([x[1] for x in reales], 3)}.", "No instalar. Detonar esos ficheros en un sandbox y confirmar con el proveedor (puede ser un falso positivo de empaquetador).", short([chain(x[0])[0] for x in reales], 4), [x[0] for x in reales])
+        for path, sig, pe in dudosos:
+            F("PRECAUCION", f"A CONFIRMAR: ClamAV marca {os.path.basename(path)} ({pe.get('Producto') or pe.get('Company') or 'binario de Microsoft'}{', ' + pe.get('Compilado', '') if pe.get('Compilado') else ''}) con una firma genérica ({sig}). Huele a falso positivo.",
+              f"Consultar el SHA256 {pe.get('SHA256', sha256(path))} en VirusTotal; aunque salga limpio, si no hace falta para el software, no desplegarlo.", chain(path)[0], [path])
     else: F("BIEN", f"ClamAV no detecta malware conocido en {scanned} ficheros (incluido el contenido de paquetes). Ojo: no detectar no es garantía de limpio.")
 elif not A.no_clam: F("INFO", "ClamAV no está disponible: sin escaneo antivirus local.", "sudo pacman -S clamav && sudo freshclam")
 F("INFO", "VirusTotal no se consulta desde aquí (no se sube nada).", "Si quieres reputación, consulta los hashes de raw/manifiesto_sha256.csv (vt-cli o la web) desde un equipo con internet.")
@@ -763,11 +897,16 @@ def corta(f):
     return (t[:107] + "...") if len(t) > 110 else t.rstrip(".:")
 ordf = sorted(FINDINGS, key=lambda f: (NORD[f["Nivel"]], f["Categoria"]))
 cnt = Counter(f["Nivel"] for f in FINDINGS); nM, nP, nI, nB = cnt["MALO"], cnt["PRECAUCION"], cnt["INFO"], cnt["BIEN"]
-ver = (f"NO APTO TAL CUAL (orientativo). Pasaría a APTO CON CONDICIONES si se resuelven los {nM} puntos en rojo." if nM else
+mCore = [f for f in FINDINGS if f["Nivel"] == "MALO" and f["Alcance"] != SOPORTE]
+mExtra = [f for f in FINDINGS if f["Nivel"] == "MALO" and f["Alcance"] == SOPORTE]
+mNR = [f for f in mCore if f["Alcance"] == DEPNR]
+if mNR: cob = ((cob + " ") if cob else "") + f"{len(mNR)} puntos en rojo están en dependencias que ningún script menciona: confirmar con el proveedor o en el Footprint si se instalan."
+ver = (f"NO APTO TAL CUAL (orientativo): {len(mCore)} puntos en rojo en lo que se instala. Pasaría a APTO CON CONDICIONES si se resuelven." if mCore else
+       f"APTO CON CONDICIONES (orientativo): no desplegar las {len(mExtra)} herramientas de soporte marcadas en rojo y aplicar las {nP} precauciones." if mExtra else
        f"APTO CON CONDICIONES (orientativo): aplicar las {nP} precauciones." if nP else
        "APTO (orientativo): no se han encontrado problemas con las comprobaciones hechas.")
 with open(os.path.join(OUT, "hallazgos.csv"), "w", newline="", encoding="utf-8-sig") as fh:
-    w = csv.DictWriter(fh, fieldnames=["Nivel", "Categoria", "Frase", "Accion", "Evidencia"]); w.writeheader(); w.writerows(FINDINGS)
+    w = csv.DictWriter(fh, fieldnames=["Nivel", "Alcance", "Categoria", "Frase", "Accion", "Evidencia"]); w.writeheader(); w.writerows(FINDINGS)
 titulo = f"Análisis estático de {os.path.basename(TARGET)}"
 acc = [f for f in ordf if f["Nivel"] in ("MALO", "PRECAUCION") and f["Accion"]]
 cats = []
@@ -779,40 +918,62 @@ if cob: L.append(f"COBERTURA: {cob}")
 L += ["El veredicto final lo pone el analista; esto es una ayuda, no un sustituto.", ""]
 if acc:
     L.append("QUÉ HACER (por prioridad):")
-    for i, a in enumerate(acc, 1): L += [f"  {i:2}. [{NTXT[a['Nivel']]}] {a['Accion']}", f"          (motivo: {corta(a['Frase'])})"]
+    for i, a in enumerate(acc, 1): L += [f"  {i:2}. [{NTXT[a['Nivel']]}]" + (f" [{TAG[a['Alcance']]}]" if a["Alcance"] in TAG else "") + f" {a['Accion']}", f"          (motivo: {corta(a['Frase'])})"]
+    L.append("")
+SEVORD = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+CVES.sort(key=lambda x: (SEVORD.get(x["Severidad"], 4), x["Componente"], x["CVE"]))
+cvecnt = Counter(x["Severidad"] for x in CVES)
+with open(os.path.join(OUT, "cves.csv"), "w", newline="", encoding="utf-8-sig") as fh:
+    w = csv.DictWriter(fh, fieldnames=["CVE", "Severidad", "Componente", "Version", "CorregidoEn", "Donde", "Fuente", "URL", "Nota"]); w.writeheader(); w.writerows(CVES)
+if CVES:
+    L.append(f"CVEs CONOCIDAS: {len(CVES)} ({cvecnt['CRITICAL']} críticas, {cvecnt['HIGH']} altas, {cvecnt['MEDIUM']} medias, {cvecnt['LOW']} bajas) - detalle en cves.csv")
+    comp = {}
+    for x in CVES: comp.setdefault((x["Componente"], x["Version"]), []).append(x)
+    for (cn, vv), g in comp.items():
+        cc = Counter(y["Severidad"] for y in g)
+        L.append(f"  - {cn} {vv}: {len(g)} CVEs ({cc['CRITICAL']} C / {cc['HIGH']} A / {cc['MEDIUM']} M / {cc['LOW']} B). Corregido en: {g[0]['CorregidoEn'] or '-'}")
+        L.append(f"      {short([y['CVE'] for y in g], 8)}")
     L.append("")
 for cat in cats:
     L += ["-" * 78, "  " + cat, "-" * 78]
     for f in sorted([x for x in FINDINGS if x["Categoria"] == cat], key=lambda x: NORD[x["Nivel"]]):
-        L.append(f"[{NTXT[f['Nivel']]}] {f['Frase']}")
+        L.append(f"[{NTXT[f['Nivel']]}]" + (f" [{TAG[f['Alcance']]}]" if f["Alcance"] in TAG else "") + f" {f['Frase']}")
         if f["Accion"]: L.append(f"      -> {f['Accion']}")
         if f["Evidencia"]: L.append(f"      · {f['Evidencia']}")
     L.append("")
 open(os.path.join(OUT, "00_INFORME.txt"), "w", encoding="utf-8-sig").write("\n".join(L))
 E = html.escape
+def resp(f): return "Proveedor" if re.search(r"(?i)\b(pedir|exigir|preguntar)\b[^.;]*proveedor|proveedor[^.;]*\b(actualizar|corregir|sustituir)", f["Accion"]) else "Nosotros"
+corr = [f for f in ordf if f["Nivel"] in ("MALO", "PRECAUCION")]
+SEVCOL = {"CRITICAL": "#7f0000", "HIGH": "#c62828", "MEDIUM": "#ef6c00", "LOW": "#757575", "UNKNOWN": "#9e9e9e"}
 H = [f"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>SNITCH - {E(titulo)}</title><style>
-body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#f6f6f8;color:#222}}h1{{margin:0}}.sub{{color:#666;margin-bottom:16px}}
+body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#f6f6f8;color:#222}}h1{{margin:0}}h2{{margin:4px 0 10px}}.sub{{color:#666;margin-bottom:16px}}
 .card{{background:#fff;border-radius:8px;padding:14px 18px;margin:12px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}}
-.b{{display:inline-block;min-width:96px;text-align:center;border-radius:4px;padding:2px 6px;font-weight:600;font-size:12px;color:#fff;margin-right:8px}}
+.b{{display:inline-block;min-width:88px;text-align:center;border-radius:4px;padding:2px 6px;font-weight:600;font-size:12px;color:#fff}}
 .MALO{{background:#c62828}}.PRECAUCION{{background:#e6a100}}.INFO{{background:#1e88e5}}.BIEN{{background:#2e7d32}}
-.f{{padding:8px 0;border-bottom:1px solid #eee}}.a{{color:#444;margin:4px 0 0 112px}}.e{{color:#888;font-size:12px;margin:2px 0 0 112px;word-break:break-all}}
-.ver{{font-size:18px;font-weight:600}}ol li{{margin:3px 0}}</style></head><body><h1>SNITCH &middot; el chivato</h1>
-<div class="sub">{E(titulo)} &middot; {HOY:%Y-%m-%d %H:%M} &middot; {E(os.uname().nodename)} &middot; Linux</div>
-<div class="card"><span class="b MALO">MALO {nM}</span><span class="b PRECAUCION">PRECAUCIÓN {nP}</span><span class="b INFO">INFO {nI}</span><span class="b BIEN">BIEN {nB}</span>
-<p class="ver">{E(ver)}</p>{('<p><b>Cobertura:</b> ' + E(cob) + '</p>') if cob else ''}<p style="color:#888">El veredicto final lo pone el analista.</p></div>"""]
-if acc:
-    H.append('<div class="card"><h2>Qué hacer (por prioridad)</h2><ol>')
-    for a in acc: H.append(f'<li><span class="b {a["Nivel"]}">{NTXT[a["Nivel"]]}</span>{E(a["Accion"])}<div class="e" style="margin-left:112px">motivo: {E(corta(a["Frase"]))}</div></li>')
-    H.append("</ol></div>")
-for cat in cats:
-    H.append(f'<div class="card"><h2>{E(cat)}</h2>')
-    for f in sorted([x for x in FINDINGS if x["Categoria"] == cat], key=lambda x: NORD[x["Nivel"]]):
-        H.append(f'<div class="f"><span class="b {f["Nivel"]}">{NTXT[f["Nivel"]]}</span>{E(f["Frase"])}')
-        if f["Accion"]: H.append(f'<div class="a">&rarr; {E(f["Accion"])}</div>')
-        if f["Evidencia"]: H.append(f'<div class="e">{E(f["Evidencia"])}</div>')
-        H.append("</div>")
-    H.append("</div>")
-H.append("</body></html>")
+table{{border-collapse:collapse;width:100%;font-size:13px}}th{{background:#37474f;color:#fff;text-align:left;padding:6px}}td{{border-bottom:1px solid #eee;padding:6px;vertical-align:top}}
+.e{{color:#888;font-size:11px;word-break:break-all}}.ver{{font-size:18px;font-weight:600}}a{{color:#1565c0;text-decoration:none}}.sv{{color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:600}}
+</style></head><body><h1>SNITCH &middot; el chivato</h1>
+<div class="sub">{E(titulo)} &middot; {HOY:%Y-%m-%d %H:%M} &middot; {E(os.uname().nodename)}</div>
+<div class="card"><p class="ver">{E(ver)}</p>
+<p><span class="b MALO">MALO {len(mCore)}</span>{(' <span class="e">(+' + str(len(mExtra)) + ' en herramientas de soporte)</span>') if mExtra else ''} <span class="b PRECAUCION">PRECAUCIÓN {nP}</span> &nbsp; CVEs: <b>{len(CVES)}</b> ({cvecnt['CRITICAL']} críticas, {cvecnt['HIGH']} altas, {cvecnt['MEDIUM']} medias, {cvecnt['LOW']} bajas)</p>
+{('<p><b>Cobertura:</b> ' + E(cob) + '</p>') if cob else ''}<p style="color:#888">El veredicto final lo pone el analista. Detalle completo (contexto y controles correctos) en 00_INFORME.txt y hallazgos.csv.</p></div>"""]
+for quien, titulo_t in (("Proveedor", "Lo tiene que corregir el proveedor"), ("Nosotros", "Lo corregimos nosotros (instalación y configuración)")):
+    rows = [f for f in corr if resp(f) == quien]
+    if not rows: continue
+    H.append(f'<div class="card"><h2>{titulo_t} ({len(rows)})</h2><table><tr><th style="width:96px">Nivel</th><th>Problema</th><th style="width:34%">Acción</th></tr>')
+    for f in rows:
+        H.append(f'<tr><td><span class="b {f["Nivel"]}">{NTXT[f["Nivel"]]}</span>' + (f'<div class="e" style="margin-top:4px">{TAG[f["Alcance"]]}</div>' if f["Alcance"] in TAG else '') + f'</td><td>{E(f["Frase"])}' + (f'<div class="e">{E(f["Evidencia"][:400])}</div>' if f["Evidencia"] else "") + f'</td><td>{E(f["Accion"])}</td></tr>')
+    H.append("</table></div>")
+if CVES:
+    H.append(f'<div class="card"><h2>CVEs conocidas ({len(CVES)})</h2><table><tr><th>CVE</th><th>Severidad</th><th>Componente</th><th>Instalada</th><th>Corregida en</th><th>Dónde</th><th>Fuente</th></tr>')
+    for x in CVES:
+        cid = f'<a href="{E(x["URL"])}">{E(x["CVE"])}</a>' if x["URL"] else E(x["CVE"])
+        H.append(f'<tr><td>{cid}' + (f'<div class="e">{E(x["Nota"])}</div>' if x["Nota"] else "") + f'</td><td><span class="sv" style="background:{SEVCOL.get(x["Severidad"], "#9e9e9e")}">{E(x["Severidad"])}</span></td><td>{E(x["Componente"])}</td><td>{E(x["Version"])}</td><td>{E(x["CorregidoEn"])}</td><td class="e">{E(x["Donde"])}</td><td>{E(x["Fuente"])}</td></tr>')
+    H.append("</table></div>")
+else:
+    H.append('<div class="card"><h2>CVEs conocidas</h2><p>No se han encontrado CVEs en los componentes que SNITCH sabe cruzar (librerías con manifiesto vía Trivy, drivers vulnerables, log4j). Los binarios nativos sin manifiesto no se cruzan con CVEs.</p></div>')
+H.append('<p class="e">Las CVEs salen de Trivy (librerías con manifiesto: .NET deps.json, Java, npm, Python), loldrivers y reglas propias. Los binarios nativos del fabricante sin manifiesto no se cruzan con bases de CVEs.</p></body></html>')
 open(os.path.join(OUT, "INFORME.html"), "w", encoding="utf-8").write("".join(H))
 open(os.path.join(RAW, "errores.log"), "w", encoding="utf-8").write("\n".join(ERRORS))
 print(); print(c("90", "═" * 78))
